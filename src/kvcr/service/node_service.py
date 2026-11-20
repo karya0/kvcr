@@ -1895,6 +1895,10 @@ class SlotTable:
             slot.quarantined = False
             slot.peer, slot.owner_alive, slot.claim_id = peer, owner_alive, claim_id
             slot.peer_uid = peer[2] if peer is not None and len(peer) > 2 else None
+            if self.agents is not None and namespace:
+                # In the same write as the slot: a crash after the slot is
+                # persisted must not leave a restored slot with no namespace.
+                self._agent_namespaces[key] = namespace
             self._persist()
         try:
             with slot.lock:
@@ -1944,6 +1948,9 @@ class SlotTable:
                 return
             if self._slots.get(slot.name) is slot:
                 del self._slots[slot.name]
+            lineage = slot.name.rsplit("/", 1)[0]
+            if not any(n.rsplit("/", 1)[0] == lineage for n in self._slots):
+                self._agent_namespaces.pop(lineage, None)
             # As in release(): a holder that came up keeps its memory until
             # its pod is gone.
             self._retiring[self._holder_pod(slot)] = [

@@ -2398,6 +2398,54 @@ def test_redeleting_a_holder_does_not_extend_the_wait_past_ensure_timeout(
     assert state["calls"] < 40 and pod in table._retiring
 
 
+def test_crash_after_the_slot_write_still_restores_the_agent(
+    tmp_path, pools, monkeypatch
+):
+    spawned = []
+
+    def spawn(command, *, env):
+        spawned.append((env["DYN_NAMESPACE"], _AgentProcess()))
+        return spawned[-1][1]
+
+    monkeypatch.setattr(node_service.subprocess, "Popen", spawn)
+    broker = make_broker(tmp_path, FakeAPI())
+    table = SlotTable(
+        broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+
+    def crash(lineage, namespace):
+        raise SystemExit  # the process dies after the slot write
+
+    table.agents.ensure = crash
+    with pytest.raises(SystemExit):
+        table.claim(
+            "t",
+            "l",
+            0,
+            total=4 * PAGE,
+            minimum=2 * PAGE,
+            maximum=None,
+            digest=DIGEST,
+            claim_id="a",
+            peer=ME,
+            owner_alive=lambda: False,
+            namespace="ns1",
+        )
+    restarted = SlotTable(
+        broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    pools.append(restarted.get("t/l/0").pool)
+    restarted.restart_agents()
+    assert list(restarted.agents.children) == ["t/l"]
+    assert spawned and spawned[0][0] == "ns1"
+
+
 def test_supervisor_restart_restarts_the_agent_of_a_retained_lineage(
     tmp_path, pools, monkeypatch
 ):
