@@ -2417,3 +2417,20 @@ def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(
     _claim(restarted, "b")
     assert waits and waits[0] == {"wait_redeleted": True}
 
+
+
+def test_same_name_rollback_third_uid_before_a_poll_is_stale(tmp_path, pools):
+    # Documents current behaviour: uid1 deleted, uid2 rebinds, uid2 deleted,
+    # and uid3 claims before poll_dgds sees uid2 gone: the one rebind is spent.
+    # The retryable-reason fix is not in scope.
+    table, dgd = _retention_table(tmp_path)
+    dgd.put("l", "uid1")
+    slot = _lineage_claim(table)
+    del dgd.crs["l"]
+    table.poll_dgds()
+    dgd.put("l", "uid2")
+    assert _lineage_claim(table, claim_id="two") is slot
+    dgd.put("l", "uid3")  # uid2 deleted and uid3 created, no poll in between
+    with pytest.raises(SlotError) as raised:
+        _lineage_claim(table, claim_id="three")
+    assert raised.value.reason == SLOT_STALE
