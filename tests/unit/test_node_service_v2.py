@@ -2412,14 +2412,17 @@ def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(tmp_path, 
     # A first claim still waits for a re-delete.
     waits.clear()
     restarted.release("t/l/0")
+    waits.clear()  # release settles its own holder
     _claim(restarted, "b")
-    assert waits and waits[0] == {"wait_redeleted": True}
+    assert waits == [{"wait_redeleted": True}]
 
 
 def test_same_name_rollback_third_uid_before_a_poll_is_stale(tmp_path, pools):
     # Documents current behaviour: uid1 deleted, uid2 rebinds, uid2 deleted,
     # and uid3 claims before poll_dgds sees uid2 gone: the one rebind is spent.
     # The retryable-reason fix is not in scope.
+    from kvcr.service.protocol import SLOT_STALE
+
     table, dgd = _retention_table(tmp_path)
     dgd.put("l", "uid1")
     slot = _lineage_claim(table)
