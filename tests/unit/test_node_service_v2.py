@@ -872,33 +872,6 @@ def test_service_main_restarts_agents_after_the_signal_mask_is_restored(
     assert signal.SIGINT not in blocked["at_restart"]
 
 
-def test_service_main_closes_agents_when_the_service_fails_to_build(
-    tmp_path, monkeypatch
-):
-    closed = []
-
-    def boom(*args, **kwargs):
-        raise OSError("bind failed")
-
-    monkeypatch.setattr(server, "InClusterPodAPI", lambda namespace: FakeAPI())
-    monkeypatch.setattr(server, "InClusterDGDAPI", lambda namespace: object())
-    monkeypatch.setattr(server, "_KVCRService", boom)
-    monkeypatch.setattr(
-        node_service.LineageAgents, "close", lambda self: closed.append(self)
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["kvcr-service"]
-        + _SLOT_ARGS
-        + ["--holder-image", _HOLDER, "--slot-root", str(tmp_path)]
-        + ["--state-agent-mode", "supervisor"],
-    )
-    with pytest.raises(OSError):
-        server.main()
-    assert len(closed) == 1
-
-
 @pytest.mark.parametrize(
     "value", ["", " ", "a b", "10.1.2.3:55001", "http://h", "h/x", "0.0.0.0", "::"]
 )

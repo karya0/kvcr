@@ -1396,27 +1396,21 @@ def main() -> None:
         ):
             slots = _build_slots(args)
             try:
-                try:
-                    server = _KVCRService(
-                        args.socket_path,
-                        args.pool_dir,
-                        guard_count=args.guard_count,
-                        pool_sizes_bytes=args.pool_sizes_bytes,
-                        compatibility_digest=args.compatibility_digest,
-                        heartbeat_timeout_seconds=(
-                            args.heartbeat_timeout_ms / 1000
-                            if args.heartbeat_timeout_ms is not None
-                            else None
-                        ),
-                        startup_timeout_seconds=args.startup_timeout_seconds,
-                        slots=slots,
-                        advertise_host=args.advertise_host,
-                    )
-                except BaseException:
-                    if slots is not None and slots.agents is not None:
-                        with slots._lock:
-                            slots.agents.close()
-                    raise
+                server = _KVCRService(
+                    args.socket_path,
+                    args.pool_dir,
+                    guard_count=args.guard_count,
+                    pool_sizes_bytes=args.pool_sizes_bytes,
+                    compatibility_digest=args.compatibility_digest,
+                    heartbeat_timeout_seconds=(
+                        args.heartbeat_timeout_ms / 1000
+                        if args.heartbeat_timeout_ms is not None
+                        else None
+                    ),
+                    startup_timeout_seconds=args.startup_timeout_seconds,
+                    slots=slots,
+                    advertise_host=args.advertise_host,
+                )
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
                 if slots is not None:
                     # After the mask is restored: agents spawned here must not
