@@ -1219,21 +1219,34 @@ class SlotTable:
         )
 
     def restart_agents(self) -> None:
-        """Supervisor mode: a restored lineage with slots gets its agent back.
+        """Supervisor mode: a retained lineage with slots and a stored namespace
+        but no running agent gets one.
 
-        Not run by the constructor: the server calls it once its signal mask
-        is restored, because a child inherits the mask it is spawned under.
+        The constructor does not run it: the server calls it once its signal
+        mask is restored, because a child inherits the mask it is spawned
+        under. The server's periodic upkeep calls it too, so a spawn that
+        failed here is retried. (Pre-F1 state files carry no agent_namespaces;
+        their restored slots stay agentless until a claim, by design.)
         """
         if self.agents is None:
             return
         for key in sorted({n.rsplit("/", 1)[0] for n in self._slots}):
             namespace = self._agent_namespaces.get(key)
-            if namespace is None:
+            if namespace is None or key in self.agents.children:
                 continue
+            if self.agents.children or self.agents.stopping:
+                continue  # one agent per node; ensure would refuse
             try:
                 self.agents.ensure(key, namespace)
             except (OSError, ValueError) as error:
                 logger.error("lineage agent restore failed lineage=%s: %s", key, error)
+
+    def upkeep_agents(self) -> None:
+        """Caller holds ``_lock``: restart a dead agent, re-ensure a missing one."""
+        if self.agents is None:
+            return
+        self.agents.upkeep()
+        self.restart_agents()
 
     def bind_journal_bytes(self, journal_bytes: int) -> None:
         """Size the meta memfd from the service's journal, unless a size was given.

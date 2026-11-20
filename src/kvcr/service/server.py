@@ -836,7 +836,7 @@ class _ThreadingUnixServer(
             self._next_dgd_poll = time.monotonic() + self.slots.dgd_poll_seconds
         if self.slots is not None and self.slots.agents is not None:
             with self.slots._lock:
-                self.slots.agents.upkeep()
+                self.slots.upkeep_agents()
 
     def dispatch(
         self,

@@ -2446,6 +2446,58 @@ def test_crash_after_the_slot_write_still_restores_the_agent(
     assert spawned and spawned[0][0] == "ns1"
 
 
+def test_upkeep_re_ensures_an_agent_whose_restore_spawn_failed(
+    tmp_path, pools, monkeypatch
+):
+    spawned = []
+    fail = {"on": False}
+
+    def spawn(command, *, env):
+        if fail["on"]:
+            raise OSError("spawn failed")
+        spawned.append(_AgentProcess())
+        return spawned[-1]
+
+    monkeypatch.setattr(node_service.subprocess, "Popen", spawn)
+    broker = make_broker(tmp_path, FakeAPI())
+    table = SlotTable(
+        broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    table.claim(
+        "t",
+        "l",
+        0,
+        total=4 * PAGE,
+        minimum=2 * PAGE,
+        maximum=None,
+        digest=DIGEST,
+        claim_id="a",
+        peer=ME,
+        owner_alive=lambda: False,
+        namespace="ns1",
+    )
+    fail["on"] = True
+    restarted = SlotTable(
+        broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    pools.append(restarted.get("t/l/0").pool)
+    restarted.restart_agents()  # the spawn fails: logged, agentless
+    assert not restarted.agents.children
+    fail["on"] = False
+    with restarted._lock:
+        restarted.upkeep_agents()
+    assert list(restarted.agents.children) == ["t/l"]
+    with restarted._lock:
+        restarted.upkeep_agents()  # nothing more to do
+    assert len(spawned) == 2
+
+
 def test_supervisor_restart_restarts_the_agent_of_a_retained_lineage(
     tmp_path, pools, monkeypatch
 ):
