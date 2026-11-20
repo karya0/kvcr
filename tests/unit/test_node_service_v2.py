@@ -2380,7 +2380,7 @@ def test_supervisor_restart_restarts_the_agent_of_a_retained_lineage(
     assert json.loads(Path(restarted._state_path).read_text())["agent_namespaces"] == {}
 
 
-def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(tmp_path, pools):
+def test_reconnect_with_retiring_holders_does_not_settle(tmp_path, pools):
     import uuid
 
     table, api = _table(tmp_path)
@@ -2408,7 +2408,7 @@ def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(tmp_path, 
         claim_generation=slot.claim_generation,
     )
     assert again is restarted.get("t/l/0")
-    assert waits == [{"wait_redeleted": False}]
+    assert waits == []  # a reconnect does not settle at all
     # A first claim still waits for a re-delete.
     waits.clear()
     restarted.release("t/l/0")
