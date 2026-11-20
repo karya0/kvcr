@@ -1982,6 +1982,8 @@ class SlotTable:
             with contextlib.suppress(Exception):
                 self.broker.release(slot.holder)
         self._settle_retiring()  # one pass: a holder already gone is uncharged
+        # Upkeep may have spawned the lineage's agent while the holder came up.
+        self._stop_unused_agent(lineage)
 
     def vacate(self, name: str, peer: Any, generation: int) -> None:
         """The claimant released its lease: free the slot, keep pool and holder.

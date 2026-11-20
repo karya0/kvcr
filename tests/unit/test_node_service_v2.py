@@ -2602,3 +2602,62 @@ def test_same_name_rollback_third_uid_before_a_poll_is_stale(tmp_path, pools):
     with pytest.raises(SlotError) as raised:
         _lineage_claim(table, claim_id="three")
     assert raised.value.reason == SLOT_STALE
+
+
+def _agent_table(tmp_path, monkeypatch, spawn=None):
+    spawned = []
+
+    def default(command, *, env):
+        spawned.append((env["DYN_NAMESPACE"], _AgentProcess()))
+        return spawned[-1][1]
+
+    monkeypatch.setattr(node_service.subprocess, "Popen", spawn or default)
+    broker = make_broker(tmp_path, FakeAPI())
+    table = SlotTable(
+        broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    return table, spawned
+
+
+def _agent_claim(table, lineage, namespace, claim_id=None):
+    return table.claim(
+        "t",
+        lineage,
+        0,
+        total=4 * PAGE,
+        minimum=2 * PAGE,
+        maximum=None,
+        digest=DIGEST,
+        claim_id=claim_id or f"worker-{lineage}",
+        peer=ME,
+        owner_alive=lambda: False,
+        namespace=namespace,
+    )
+
+
+def test_failed_first_claim_stops_an_agent_upkeep_started_meanwhile(
+    tmp_path, pools, monkeypatch
+):
+    table, spawned = _agent_table(tmp_path, monkeypatch)
+    real_ensure = table.broker.ensure
+
+    def ensure(holder, timeout_s):
+        real_ensure(holder, timeout_s)
+        with table._lock:  # upkeep ticks while the holder comes up
+            table.upkeep_agents()
+        assert list(table.agents.children) == ["t/a"]
+        raise RuntimeError("holder not ready")
+
+    table.broker.ensure = ensure
+    with pytest.raises(SlotError) as raised:
+        _agent_claim(table, "a", "ns1")
+    assert raised.value.reason == INTERNAL
+    assert spawned[0][1].terminated and not table.agents.children
+    assert not table.agents.stopping and table._agent_namespaces == {}
+    table.broker.ensure = real_ensure
+    assert _agent_claim(table, "b", "ns1").name == "t/b/0"  # not one-per-node
+    table.agents.close()
+
