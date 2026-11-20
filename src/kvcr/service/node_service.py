@@ -1851,6 +1851,18 @@ class SlotTable:
                 raise SlotError(SLOT_HELD, f"slot {name} is held")
             if queue and not reconnect:
                 queue.pop(0).close()
+            stored_namespace = self._agent_namespaces.get(key)
+            if (
+                self.agents is not None
+                and namespace
+                and stored_namespace not in (None, namespace)
+            ):
+                # Refused as agents.ensure would, before anything is persisted.
+                raise SlotError(
+                    INTERNAL,
+                    f"state agent for {lineage}: "
+                    "state-agent namespace differs for retained lineage",
+                )
             if slot is not None:
                 if slot.digest != digest:
                     raise SlotError(
@@ -1936,9 +1948,6 @@ class SlotTable:
             try:
                 with self._lock:
                     self.agents.ensure(f"{tenant}/{lineage}", namespace)
-                    if self._agent_namespaces.get(key) != namespace:
-                        self._agent_namespaces[key] = namespace
-                        self._persist()
             except (OSError, ValueError) as error:
                 self._abort_claim(slot, created, generation)
                 # A refused first spawn must not outlive its aborted slot.

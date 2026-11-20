@@ -2661,3 +2661,29 @@ def test_failed_first_claim_stops_an_agent_upkeep_started_meanwhile(
     assert _agent_claim(table, "b", "ns1").name == "t/b/0"  # not one-per-node
     table.agents.close()
 
+
+def test_rejected_namespace_mismatch_claim_leaves_the_stored_namespace(
+    tmp_path, pools, monkeypatch
+):
+    table, spawned = _agent_table(tmp_path, monkeypatch)
+    _agent_claim(table, "l", "ns1", claim_id="a")
+    with pytest.raises(SlotError) as raised:
+        _agent_claim(table, "l", "ns2", claim_id="b")
+    assert raised.value.reason == INTERNAL
+    assert "namespace differs" in str(raised.value)
+    assert table._agent_namespaces == {"t/l": "ns1"}
+    assert json.loads(Path(table._state_path).read_text())["agent_namespaces"] == {
+        "t/l": "ns1"
+    }
+    restarted = SlotTable(
+        table.broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    pools.append(restarted.get("t/l/0").pool)
+    restarted.restart_agents()
+    assert [ns for ns, _ in spawned] == ["ns1", "ns1"]
+    restarted.agents.close()
+    table.agents.close()
+
