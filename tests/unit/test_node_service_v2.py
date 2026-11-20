@@ -833,6 +833,45 @@ def test_service_main_passes_the_slot_table_to_the_service(tmp_path, monkeypatch
     assert seen["slots"].broker.toucher is True
 
 
+def test_service_main_restarts_agents_after_the_signal_mask_is_restored(
+    tmp_path, monkeypatch
+):
+    import signal
+
+    blocked = {}
+    real = SlotTable.restart_agents
+
+    def record(self):
+        blocked["at_restart"] = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        real(self)
+
+    class Fake:
+        def __init__(self, *args, slots, **kwargs):
+            self.slots = slots
+            blocked["at_construct"] = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+        def serve_forever(self):
+            raise server._ShutdownRequested
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(server, "InClusterPodAPI", lambda namespace: FakeAPI())
+    monkeypatch.setattr(server, "_KVCRService", Fake)
+    monkeypatch.setattr(SlotTable, "restart_agents", record)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["kvcr-service"]
+        + _SLOT_ARGS
+        + ["--holder-image", _HOLDER, "--slot-root", str(tmp_path)],
+    )
+    server.main()
+    assert signal.SIGTERM in blocked["at_construct"]
+    assert signal.SIGTERM not in blocked["at_restart"]
+    assert signal.SIGINT not in blocked["at_restart"]
+
+
 @pytest.mark.parametrize(
     "value", ["", " ", "a b", "10.1.2.3:55001", "http://h", "h/x", "0.0.0.0", "::"]
 )
@@ -2372,6 +2411,8 @@ def test_supervisor_restart_restarts_the_agent_of_a_retained_lineage(
         state_agent_mode="supervisor",
     )
     pools.append(restarted.get("t/l/0").pool)
+    assert not restarted.agents.children and len(spawned) == 1  # not in __init__
+    restarted.restart_agents()
     # Present before any claim; the retained slot's lineage namespace is kept.
     assert list(restarted.agents.children) == ["t/l"]
     assert len(spawned) == 2 and spawned[1][0] == "ns1"

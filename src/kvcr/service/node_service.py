@@ -1217,10 +1217,13 @@ class SlotTable:
             if state_agent_mode == "supervisor"
             else None
         )
-        self._restart_agents()
 
-    def _restart_agents(self) -> None:
-        """Supervisor mode: a restored lineage with slots gets its agent back."""
+    def restart_agents(self) -> None:
+        """Supervisor mode: a restored lineage with slots gets its agent back.
+
+        Not run by the constructor: the server calls it once its signal mask
+        is restored, because a child inherits the mask it is spawned under.
+        """
         if self.agents is None:
             return
         for key in sorted({n.rsplit("/", 1)[0] for n in self._slots}):

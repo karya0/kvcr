@@ -1394,6 +1394,7 @@ def main() -> None:
             health_status,
             args.health_dependency_url,
         ):
+            slots = _build_slots(args)
             try:
                 server = _KVCRService(
                     args.socket_path,
@@ -1407,10 +1408,14 @@ def main() -> None:
                         else None
                     ),
                     startup_timeout_seconds=args.startup_timeout_seconds,
-                    slots=_build_slots(args),
+                    slots=slots,
                     advertise_host=args.advertise_host,
                 )
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                if slots is not None:
+                    # After the mask is restored: agents spawned here must not
+                    # inherit blocked SIGINT/SIGTERM.
+                    slots.restart_agents()
                 logger.info(
                     "KVCR service ready: socket=%s guards=%d pool_sizes_bytes=%s "
                     "journal_bytes=%d advertise_host=%s",
