@@ -2687,3 +2687,38 @@ def test_rejected_namespace_mismatch_claim_leaves_the_stored_namespace(
     restarted.agents.close()
     table.agents.close()
 
+
+def test_persistent_spawn_failure_is_logged_once_and_retried(
+    tmp_path, pools, monkeypatch, caplog
+):
+    fail = {"on": False}
+    attempts = []
+
+    def spawn(command, *, env):
+        if fail["on"]:
+            attempts.append(1)
+            raise OSError("spawn failed")
+        return _AgentProcess()
+
+    table, _ = _agent_table(tmp_path, monkeypatch, spawn)
+    _agent_claim(table, "l", "ns1")
+    fail["on"] = True
+    restarted = SlotTable(
+        table.broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    pools.append(restarted.get("t/l/0").pool)
+    with caplog.at_level("ERROR"):
+        for _ in range(5):
+            with restarted._lock:
+                restarted.upkeep_agents()
+    assert len(attempts) == 5  # still retried every tick
+    assert sum("restore failed" in r.getMessage() for r in caplog.records) == 1
+    fail["on"] = False
+    with restarted._lock:
+        restarted.upkeep_agents()
+    assert list(restarted.agents.children) == ["t/l"]
+    assert not restarted._restore_failed
+    restarted.agents.close()

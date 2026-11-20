@@ -1210,6 +1210,7 @@ class SlotTable:
         # Namespace of each lineage's supervisor state agent, persisted so a
         # restarted supervisor can start the agent for retained slots.
         self._agent_namespaces: dict[str, str] = {}
+        self._restore_failed: set[str] = set()
         self.stand_down: Callable[[str], None] | None = None
         self._restore()
         self.agents = (
@@ -1239,7 +1240,17 @@ class SlotTable:
             try:
                 self.agents.ensure(key, namespace)
             except (OSError, ValueError) as error:
-                logger.error("lineage agent restore failed lineage=%s: %s", key, error)
+                # Upkeep retries about twice a second: log a lineage once.
+                if key not in self._restore_failed:
+                    self._restore_failed.add(key)
+                    logger.error(
+                        "lineage agent restore failed lineage=%s: %s "
+                        "(retrying; not logged again until it succeeds)",
+                        key,
+                        error,
+                    )
+            else:
+                self._restore_failed.discard(key)
 
     def upkeep_agents(self) -> None:
         """Caller holds ``_lock``: restart a dead agent, re-ensure a missing one."""
