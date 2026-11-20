@@ -1207,6 +1207,9 @@ class SlotTable:
         # Released slots' [bytes, holder claim] by holder pod name, counted until
         # the pod is gone; persisted, so a restarted supervisor still counts them.
         self._retiring: dict[str, list] = {}
+        # Namespace of each lineage's supervisor state agent, persisted so a
+        # restarted supervisor can start the agent for retained slots.
+        self._agent_namespaces: dict[str, str] = {}
         self.stand_down: Callable[[str], None] | None = None
         self._restore()
         self.agents = (
@@ -1214,6 +1217,20 @@ class SlotTable:
             if state_agent_mode == "supervisor"
             else None
         )
+        self._restart_agents()
+
+    def _restart_agents(self) -> None:
+        """Supervisor mode: a restored lineage with slots gets its agent back."""
+        if self.agents is None:
+            return
+        for key in sorted({n.rsplit("/", 1)[0] for n in self._slots}):
+            namespace = self._agent_namespaces.get(key)
+            if namespace is None:
+                continue
+            try:
+                self.agents.ensure(key, namespace)
+            except (OSError, ValueError) as error:
+                logger.error("lineage agent restore failed lineage=%s: %s", key, error)
 
     def bind_journal_bytes(self, journal_bytes: int) -> None:
         """Size the meta memfd from the service's journal, unless a size was given.
@@ -1265,6 +1282,7 @@ class SlotTable:
                 "epochs": self._epochs,
                 "generations": self._generations,
                 "retiring": self._retiring,
+                "agent_namespaces": self._agent_namespaces,
                 "slots": {
                     name: {
                         "digest": slot.digest,
@@ -1307,6 +1325,7 @@ class SlotTable:
         self._epochs = {k: int(v) for k, v in data.get("epochs", {}).items()}
         self._generations = {k: int(v) for k, v in data.get("generations", {}).items()}
         self._retiring = data.get("retiring", {})
+        self._agent_namespaces = data.get("agent_namespaces", {})
         for name, rec in data.get("slots", {}).items():
             pool = RegionPool.create(
                 rec["effective_maximum_bytes"], meta_bytes=self.meta_bytes
@@ -1895,6 +1914,9 @@ class SlotTable:
             try:
                 with self._lock:
                     self.agents.ensure(f"{tenant}/{lineage}", namespace)
+                    if self._agent_namespaces.get(key) != namespace:
+                        self._agent_namespaces[key] = namespace
+                        self._persist()
             except (OSError, ValueError) as error:
                 self._abort_claim(slot, created, generation)
                 # A refused first spawn must not outlive its aborted slot.
@@ -2383,6 +2405,8 @@ class SlotTable:
             return
         with self._lock:
             last = not any(n.rsplit("/", 1)[0] == lineage for n in self._slots)
+            if last and self._agent_namespaces.pop(lineage, None) is not None:
+                self._persist()
             child = self.agents.detach(lineage) if last else None
         if child is not None:
             try:

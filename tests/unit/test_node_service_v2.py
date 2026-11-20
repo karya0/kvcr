@@ -2330,3 +2330,51 @@ def test_redeleting_a_holder_does_not_extend_the_wait_past_ensure_timeout(
     # Without the fix every re-delete restarts the wait: about 40 * 0.02 s.
     assert time.monotonic() - started < 0.6
     assert state["calls"] < 40 and pod in table._retiring
+
+
+def test_supervisor_restart_restarts_the_agent_of_a_retained_lineage(
+    tmp_path, pools, monkeypatch
+):
+    spawned = []
+
+    def spawn(command, *, env):
+        spawned.append((env["DYN_NAMESPACE"], _AgentProcess()))
+        return spawned[-1][1]
+
+    monkeypatch.setattr(node_service.subprocess, "Popen", spawn)
+    api = FakeAPI()
+    broker = make_broker(tmp_path, api)
+    table = SlotTable(
+        broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    slot = table.claim(
+        "t",
+        "l",
+        0,
+        total=4 * PAGE,
+        minimum=2 * PAGE,
+        maximum=None,
+        digest=DIGEST,
+        claim_id="a",
+        peer=ME,
+        owner_alive=lambda: False,
+        namespace="ns1",
+    )
+    assert list(table.agents.children) == ["t/l"] and len(spawned) == 1
+    # The supervisor restarts; the agent child died with it.
+    restarted = SlotTable(
+        broker,
+        HEADROOM + 64 * PAGE,
+        require_pod_identity=False,
+        state_agent_mode="supervisor",
+    )
+    pools.append(restarted.get("t/l/0").pool)
+    # Present before any claim; the retained slot's lineage namespace is kept.
+    assert list(restarted.agents.children) == ["t/l"]
+    assert len(spawned) == 2 and spawned[1][0] == "ns1"
+    restarted.release(slot.name)
+    assert spawned[1][1].terminated and not restarted.agents.children
+    assert json.loads(Path(restarted._state_path).read_text())["agent_namespaces"] == {}
