@@ -1769,8 +1769,9 @@ class SlotTable:
         if retiring:
             # Holders that have left since their abort; one whose delete is
             # retried is waited for, so a reclaim victim is taken only for a
-            # real shortfall.
-            self._settle_retiring(wait_redeleted=True)
+            # real shortfall. A reconnect never waits: it must answer within
+            # the worker's lease TTL.
+            self._settle_retiring(wait_redeleted=claim_generation is None)
         cr = None if self.dgd_api is None else self._dgd(lineage)
         gone_uid = self._gone_owner(name, claim_id)
         need = minimum or total or maximum

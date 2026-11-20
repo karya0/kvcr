@@ -2378,3 +2378,42 @@ def test_supervisor_restart_restarts_the_agent_of_a_retained_lineage(
     restarted.release(slot.name)
     assert spawned[1][1].terminated and not restarted.agents.children
     assert json.loads(Path(restarted._state_path).read_text())["agent_namespaces"] == {}
+
+
+def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(
+    tmp_path, pools
+):
+    import uuid
+
+    table, api = _table(tmp_path)
+    claim_id = uuid.uuid4().hex
+    slot = _claim(table, claim_id, total=2, minimum=2, maximum=8)
+    restarted = SlotTable(
+        table.broker, HEADROOM + 64 * PAGE, require_pod_identity=False
+    )
+    pools.append(restarted.get("t/l/0").pool)
+    restarted._retiring["gaas-pool-other"] = [PAGE, slot.holder]
+    waits = []
+    restarted._settle_retiring = lambda **kwargs: waits.append(kwargs)
+    restarted.start_quarantine()
+    again, _ = restarted.claim_with_generation(
+        "t",
+        "l",
+        0,
+        total=2 * PAGE,
+        minimum=2 * PAGE,
+        maximum=8 * PAGE,
+        digest=DIGEST,
+        claim_id=claim_id,
+        peer=ME,
+        owner_alive=lambda: True,
+        claim_generation=slot.claim_generation,
+    )
+    assert again is restarted.get("t/l/0")
+    assert waits == [{"wait_redeleted": False}]
+    # A first claim still waits for a re-delete.
+    waits.clear()
+    restarted.release("t/l/0")
+    _claim(restarted, "b")
+    assert waits and waits[0] == {"wait_redeleted": True}
+
