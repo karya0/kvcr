@@ -2380,9 +2380,7 @@ def test_supervisor_restart_restarts_the_agent_of_a_retained_lineage(
     assert json.loads(Path(restarted._state_path).read_text())["agent_namespaces"] == {}
 
 
-def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(
-    tmp_path, pools
-):
+def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(tmp_path, pools):
     import uuid
 
     table, api = _table(tmp_path)
@@ -2416,7 +2414,6 @@ def test_reconnect_with_retiring_holders_does_not_wait_for_a_redelete(
     restarted.release("t/l/0")
     _claim(restarted, "b")
     assert waits and waits[0] == {"wait_redeleted": True}
-
 
 
 def test_same_name_rollback_third_uid_before_a_poll_is_stale(tmp_path, pools):
