@@ -523,7 +523,11 @@ class _Run:
         (work / "pools").mkdir(parents=True)
         (work / "slots").mkdir(mode=0o700)
         path = [str(SRC), os.environ.get("PYTHONPATH", "")]
-        self.env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, path)))
+        self.env = dict(
+            os.environ,
+            PYTHONPATH=os.pathsep.join(filter(None, path)),
+            PYTHONFAULTHANDLER="1",  # a native crash leaves its Python stack
+        )
         self.peer_env = dict(self.env, KVCR_LOG_LEVEL="DEBUG")
         self.argv = _service_argv(work)
         self.guard_port = _free_port()
@@ -682,7 +686,7 @@ def _hint_results(path: Path, action: str) -> list[dict]:
             found.append(
                 {
                     "action_type": match.group(2),
-                    "status": match.group(3),
+                    "status": match.group(3).lower(),  # HintStatus logs upper case
                     "reason": match.group(4),
                     "failures": match.group(5),
                 }
