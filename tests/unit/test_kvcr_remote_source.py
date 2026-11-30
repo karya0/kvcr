@@ -29,17 +29,81 @@ from _kvcr_test_utils import (
     _start_write_message,
     _wait_until,
 )
+from nixl import nixlRemoteDisconnectError
 
-from kvcr import DURATION_METRIC, TRANSFER_BLOCKS_METRIC, TRANSFER_BYTES_METRIC
+from kvcr import (
+    DURATION_METRIC,
+    TRANSFER_BLOCKS_METRIC,
+    TRANSFER_BYTES_METRIC,
+    UNSERVED_BLOCKS_METRIC,
+)
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.backends.remote_fw_dram import _RemoteFWDram
-from kvcr.backends.remote_ops import _CONTROL_DECODER, _TargetMetadata
+from kvcr.backends.remote_ops import _CONTROL_DECODER, _failed_result, _TargetMetadata
 from kvcr.backends.remote_sources import _FwMemResidency, _RemoteSources, _SourcePinOp
 from kvcr.config import KVCRConfig, LocalDramOptions
 from kvcr.runtime.core import _BlockRecord, _KVCRCore
-from kvcr.runtime.progress import _STOP, _TransferRef
+from kvcr.runtime.progress import _STOP, _TransferRef, _wait_for_wake
 from kvcr.service.recovery_journal import install_recovery_records
-from kvcr.types import BlockKey, PinHandle, PinRequestId, RegionDescriptor
+from kvcr.types import (
+    BlockKey,
+    OpEntryResult,
+    OpEntryStatus,
+    PinHandle,
+    PinRequestId,
+    RegionDescriptor,
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ready", "ambiguous", "stale", "adapter_error", "incomplete", "duplicate_key"],
+)
+def test_resolve_hashes_reports_each_hash_without_pinning_or_copying(case):
+    """Resolution needs only inventory and an adapter, with no transfer/pin APIs."""
+    key = BlockKey(b"full-key-with-group")
+    adapter = SimpleNamespace()
+    adapter.decode_from_router = Mock(
+        side_effect=[
+            {
+                "ambiguous": ValueError("collision"),
+                "adapter_error": RuntimeError("bug"),
+            }.get(case, key),
+            KeyError(999),
+        ]
+    )
+    residency = _LocalDramResidency(
+        (("", 0), (":tail", 1)) if case == "incomplete" else (("", 0),),
+        _LocalDramState.READY,
+        pending_labels={":tail"} if case == "incomplete" else None,
+    )
+    core = SimpleNamespace(
+        _key_adapter=adapter,
+        _block_sizes={"": 16},
+        _block_record_map={}
+        if case == "stale"
+        else {key: _BlockRecord(local_dram=residency)},
+    )
+    hashes = (123, 999)
+    if case == "duplicate_key":
+        adapter.decode_from_router.side_effect = [key, key, KeyError(999)]
+        hashes = (123, 124, 999)
+    groups, failures = _KVCRCore.resolve_hashes(core, hashes)
+    assert failures.pop(999) == "not_found"
+    if case in ("ready", "duplicate_key"):
+        assert groups == {(("",), (16,)): {key: 123}}
+        assert failures == (
+            {124: "resolution_failed"} if case == "duplicate_key" else {}
+        )
+    else:
+        assert not groups and failures == {
+            123: {
+                "ambiguous": "ambiguous_hash",
+                "stale": "source_not_transferable",
+                "incomplete": "source_not_transferable",
+                "adapter_error": "resolution_failed",
+            }[case]
+        }
 
 
 @pytest.mark.parametrize("level", [logging.DEBUG, logging.INFO])
@@ -49,7 +113,7 @@ from kvcr.types import BlockKey, PinHandle, PinRequestId, RegionDescriptor
     [
         ((None, {}), "invalid framework pin result"),
         (("pin", {}), "request_pin returned incomplete descriptors"),
-        (("pin", {b"key": None}), "request_pin returned no descriptors"),
+        (("pin", {b"key": None}), "framework_pin_empty keys=1"),
         (("pin", {b"key": []}), "descriptor normalization or installation failed"),
     ],
 )
@@ -64,7 +128,11 @@ def test_framework_pin_rejection_diagnostic(
         argument.__eq__.return_value = True
         argument.__str__.return_value = "private callback data"
     remote._kvcr._normalize_descriptors.side_effect = ValueError(argument)
-    assert _RemoteSources._install_framework_pin(remote, [b"key"], result) is None
+    rejected = reason != "framework_pin_empty keys=1"
+    assert _RemoteSources._install_framework_pin(remote, [b"key"], result) == (
+        None,
+        rejected,
+    )
     remote._discard_pin_result.assert_called_once_with(result, [b"key"])
     assert (reason in caplog.text) == (level == logging.DEBUG)
     assert "private callback data" not in caplog.text
@@ -87,17 +155,25 @@ def _write_probe_message(op_handle: int, incarnation=None) -> bytes:
 
 
 @pytest.mark.parametrize(
-    "keys,completed_indices,source_case",
+    "keys,completed_indices,source_case,unserved,expected",
     [
-        ([b"local"], [0], "ready"),
-        ([b"missing", b"local", b"absent"], [1], "ready"),
-        ([b"missing"], [], "ready"),
-        ([b"local"], [], "no_local"),
-        ([b"local"], [], "key_layout"),
-        ([b"local"], [], "requested_labels"),
+        ([b"local"], [0], "ready", {}, "success"),
+        (
+            [b"missing", b"local", b"absent"],
+            [1],
+            "ready",
+            {"not_resident": [0, 2]},
+            "partial",
+        ),
+        ([b"missing"], [], "ready", {"not_resident": [0]}, "miss"),
+        ([b"local"], [], "no_local", {"not_resident": [0]}, "miss"),
+        ([b"local"], [], "key_layout", {"layout_mismatch": [0]}, "failed"),
+        ([b"local"], [], "requested_labels", {"layout_mismatch": [0]}, "failed"),
     ],
 )
-def test_framework_pinning_disabled(keys, completed_indices, source_case, kvcr_caplog):
+def test_framework_pinning_disabled(
+    keys, completed_indices, source_case, unserved, expected, kvcr_caplog
+):
     kvcr_caplog.set_level(logging.DEBUG, logger="kvcr.backends.local_dram_pools")
     pinning = SimpleNamespace(
         request_pin=None,
@@ -110,6 +186,9 @@ def test_framework_pinning_disabled(keys, completed_indices, source_case, kvcr_c
         agent,
         pinning,
         control,
+        KVCRConfig(
+            nixl_agent_name="source", pool_layouts=[("", 16)], enable_telemetry=True
+        ),
         name="source",
         framework_regions=[_buffer_region(memory, 16)],
         local_dram=(
@@ -150,15 +229,164 @@ def test_framework_pinning_disabled(keys, completed_indices, source_case, kvcr_c
         "op_handle": 12,
         "success": True,
         "completed_indices": completed_indices,
+        **({"unserved": unserved} if unserved else {}),
     }
     if completed_indices:
         assert agent.xfers[-1][3] == [(128 + 16 * completed_indices[0], 16, 0)]
     _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    records = source.get_stats().records
+    # The source labels its own view: a layout mismatch is its fault, a block it
+    # does not hold is a miss. Undelivered blocks are counted on the target only.
+    assert ("source_write", expected) in {
+        labels for _, name, _, labels in records if name == DURATION_METRIC
+    }
+    assert not any(name == UNSERVED_BLOCKS_METRIC for _, name, _, _ in records)
     source.close()
     assert "framework pin result polling failed" not in kvcr_caplog.text
     assert ("start_write layout mismatch" in kvcr_caplog.text) == (
         source_case in ("key_layout", "requested_labels")
     )
+
+
+def _pinless_source(size=16, **kwargs):
+    """Pinless source over one local-DRAM buffer; keep the returned buffer alive."""
+    memory = ctypes.create_string_buffer(size)
+    agent, control = FakeNixlAgent(), FakeBytesControl()
+    source = _new_kvcr(
+        agent,
+        SimpleNamespace(request_pin=None, poll_pin_results=None, release_pin=None),
+        control,
+        name="source",
+        framework_regions=[_buffer_region(memory, 16)],
+        local_dram=LocalDramOptions([("", ctypes.addressof(memory), size)]),
+        **kwargs,
+    )
+    return source, agent, control, memory
+
+
+@pytest.mark.parametrize(
+    "keys,invalid_index,invalid_pool,accepted,validated",
+    [
+        (2, 0, "", True, 1),  # Invalid destination belongs to a missing key.
+        (2, 1, "", False, 1),
+        (2, 0, "unknown", True, 1),
+        (1, 0, "unknown", False, 0),  # Nothing claimed: whole request is checked.
+    ],
+)
+def test_pinless_write_validates_only_claimed_destinations(
+    keys, invalid_index, invalid_pool, accepted, validated, kvcr_caplog
+):
+    kvcr_caplog.set_level(logging.DEBUG, logger="kvcr.runtime.core")
+    source, agent, control, _memory = _pinless_source()
+    agent.state = "DONE"
+    deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
+    assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
+    residency = source._core._block_record_map[b"local"].local_dram
+    payload = msgspec.msgpack.decode(
+        _start_write_message(12, b"local", target_agent="target")
+    )
+    payload["keys"] = [b"missing", b"local"][:keys]
+    payload["dst_descriptors"] = [[_TransferRef("target", i)] for i in range(keys)]
+    payload["dst_descriptors"][invalid_index] = [
+        _TransferRef("target", 1024, invalid_pool)
+    ]
+    with patch.object(
+        source._core, "_validate_descriptors", wraps=source._core._validate_descriptors
+    ) as validate:
+        with source._core._state_lock:
+            control.incoming.append(msgspec.msgpack.encode(payload))
+            _wait_until(
+                lambda: (
+                    len(agent.xfers) == 2
+                    or bool(agent.sent_notifs)
+                    or source._core._progress._failure is not None
+                )
+            )
+            source._core._progress.raise_if_failed()
+        notification = agent.xfers[-1][5] if accepted else agent.sent_notifs[-1][1]
+        decoded = _decode_notif(notification)
+        assert decoded["success"] is accepted
+        if not accepted:
+            # The target reports the refusal under its own reason, not a bare failure.
+            assert decoded["reason"] == "invalid_result"
+            assert _failed_result("invalid_result") == OpEntryResult(
+                OpEntryStatus.FAILED, reason="invalid_result"
+            )
+        assert [call.args[0] for call in validate.call_args_list] == [
+            tuple(payload["dst_descriptors"][validated])
+        ]
+        assert len(agent.xfers) == (2 if accepted else 1)  # Deposit [+ one WRITE].
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    assert residency.source_readers == 0
+
+
+def test_pinless_write_refused_when_validation_expires_a_deadline():
+    source, agent, control, _memory = _pinless_source()
+    agent.state = "DONE"
+    deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
+    assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
+    residency = source._core._block_record_map[b"local"].local_dram
+    stalled_for = 0.0
+    validate = source._core._validate_descriptors
+    clock = source._core._clock
+
+    def slow_validate(*args, **kwargs):
+        nonlocal stalled_for
+        validate(*args, **kwargs)
+        stalled_for = 3600.0  # Validation consumed the request's remaining budget.
+
+    with (
+        patch.object(source._core, "_clock", lambda: clock() + stalled_for),
+        patch.object(source._core, "_validate_descriptors", slow_validate),
+    ):
+        control.incoming.append(
+            _start_write_message(12, b"local", target_agent="target")
+        )
+        _poll_until(source, lambda _: bool(agent.sent_notifs))
+    assert not _decode_notif(agent.sent_notifs[-1][1])["success"]
+    assert len(agent.xfers) == 1  # Only the deposit; no native WRITE.
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    assert residency.source_readers == 0
+
+
+def test_pending_pinless_source_validates_before_native_submission():
+    source, agent, control, _memory = _pinless_source(32)
+    source.deposit(
+        {b"pending": [_mem_descriptor(i, end_point_name="source") for i in range(2)]}
+    )
+    _wait_until(lambda: len(agent.xfers) == 1)
+    backend = source._core._remote_fw_dram
+    bad = [_TransferRef("target", 0), _TransferRef("foreign", 1)]
+    good = [_TransferRef("target", 0), _TransferRef("target", 1)]
+    payload = msgspec.msgpack.decode(
+        _start_write_message(12, b"pending", target_agent="target")
+    )
+    # Op 12 is invalid for the block it selects; op 13 only has an invalid
+    # destination for a key the source does not hold, so it is not inspected.
+    payload["dst_descriptors"] = [bad]
+    refused = msgspec.msgpack.encode(payload)
+    payload.update(op_handle=13, keys=[b"missing", b"pending"])
+    payload["dst_descriptors"] = [bad, good]
+    accepted = msgspec.msgpack.encode(payload)
+    with patch.object(
+        source._core, "_validate_descriptors", wraps=source._core._validate_descriptors
+    ) as validate:
+        control.incoming.extend([refused, accepted])
+        # Wait until both are queued behind the filling block, then poll more:
+        # a queued op must not validate while it waits.
+        _poll_until(source, lambda _: len(backend._sources._source_pin_ops) == 2)
+        for _ in range(5):
+            source.poll_completed()
+        assert validate.call_count == 0
+        agent.state = "DONE"
+        _poll_until(source, lambda _: bool(agent.sent_notifs) and len(agent.xfers) == 2)
+        # Op 12 is refused; op 13 reaches a native write (its success notification
+        # rides on that write, not on sent_notifs).
+        assert [_decode_notif(n)["op_handle"] for _, n in agent.sent_notifs] == [12]
+        assert not _decode_notif(agent.sent_notifs[0][1])["success"]
+        assert validate.call_count == 2  # Once per op, after selection.
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    assert source._core._block_record_map[b"pending"].local_dram.claim_count == 0
 
 
 @pytest.mark.parametrize("transfer_state,recovered", [("PROC", False), ("DONE", True)])
@@ -415,20 +643,23 @@ def test_local_source_waits_for_declared_pieces(
     assert not source._core._local_dram_sources_by_op
     assert residency.claim_count == 0
     assert pinning.searches == ([rejected] if mixed else [])
+    # One warning per operation, without key bytes.
     assert [
         record.args[1]
         for record in caplog.records
         if "start_write layout mismatch" in record.message
-    ] == list(rejected)
+    ] == ([len(rejected)] if rejected else [])
 
 
 @pytest.mark.parametrize(
     "outcome", ["write", "framework", "deadline", "cancel", "route", "shutdown"]
 )
-def test_local_source_retries_after_reader_contention(outcome):
+def test_local_source_retries_after_reader_contention(monkeypatch, outcome):
     memory = ctypes.create_string_buffer(16)
     descriptor = _mem_descriptor(end_point_name="source")
     agent, pinning, control = FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl()
+    # Lets the idle progress thread back off, as it does with a real channel.
+    control.wait_for_input = _wait_for_wake
     if outcome != "framework":
         pinning.request_pin = pinning.poll_pin_results = None
         pinning.release_pin = pinning.cancel_pin_request = None
@@ -444,6 +675,21 @@ def test_local_source_retries_after_reader_contention(outcome):
     source._core._clock = lambda: now
     local = source._core._local_dram._pools
     backend = source._core._remote_fw_dram
+    progress = source._core._progress
+    waits: list[float] = []
+    attempts: list[object] = []
+    wait_for_work, acquire_readers = progress._wait_for_work, local.acquire_readers
+
+    def record_wait(timeout: float) -> None:
+        waits.append(timeout)
+        wait_for_work(timeout)
+
+    def record_attempt(*args, **kwargs):
+        attempts.append(args)
+        return acquire_readers(*args, **kwargs)
+
+    monkeypatch.setattr(progress, "_wait_for_work", record_wait)
+    monkeypatch.setattr(local, "acquire_readers", record_attempt)
     key = BlockKey(b"local")
     requested_key = BlockKey(b"framework-only") if outcome == "framework" else key
     try:
@@ -465,6 +711,13 @@ def test_local_source_retries_after_reader_contention(outcome):
                 )
             )
             _wait_until(lambda: bool(backend._pending_local_sources))
+            if outcome == "write":
+                # Releasing the lock sends no wakeup, so contended retries must keep
+                # the loop polling instead of backing off past the deadline.
+                waits.clear()
+                retried = len(attempts)
+                _wait_until(lambda: len(attempts) >= retried + 3)
+                assert waits == []
             assert len(agent.xfers) == 1
             assert source._core._block_record_map[key].local_dram.claim_count == 0
             if outcome == "deadline":
@@ -481,6 +734,12 @@ def test_local_source_retries_after_reader_contention(outcome):
                     "type": "write_done",
                     "op_handle": 12,
                     "success": False,
+                    "reason": {
+                        "deadline": "deadline",
+                        "cancel": "cancelled",
+                        "route": "route_changed",
+                        "shutdown": "shutdown",
+                    }[outcome],
                 }
                 assert len(agent.xfers) == 1
 
@@ -511,21 +770,18 @@ def test_local_source_retries_after_reader_contention(outcome):
         )
 
 
+@pytest.mark.parametrize(
+    "remaining_ms,source_timeout_ms", [(100, 10_000), (10_000, 100)]
+)
 @pytest.mark.parametrize("pin_before_deadline", [True, False])
 def test_kvcr_start_write_respects_framework_pin_deadline(
     pin_before_deadline: bool,
+    remaining_ms: int,
+    source_timeout_ms: int,
     caplog,
 ) -> None:
-    """Source writes must not start after their framework-pin deadline."""
+    """Receipt starts the smaller budget, including owner and framework-pin waits."""
     caplog.set_level(logging.DEBUG, logger="kvcr.runtime.core")
-    now = 0.0
-    deadline_captured = threading.Event()
-
-    def clock() -> float:
-        captured = now
-        deadline_captured.set()
-        return captured
-
     source_agent = FakeNixlAgent(metadata=b"source-md")
     pinning = PendingPrimaryPinning()
     control = FakeBytesControl()
@@ -536,26 +792,26 @@ def test_kvcr_start_write_respects_framework_pin_deadline(
         KVCRConfig(
             nixl_agent_name="source",
             pool_layouts=[("", 16)],
-            operation_timeout_ms=10_000,
+            operation_timeout_ms=source_timeout_ms,
             abandon_timeout_ms=20_000,
         ),
         name="source",
     )
-    source._core._clock = clock
+    now = 0.05  # Handling starts 50 ms after the transport received the request.
+    source._core._clock = lambda: now
+    control._clock = lambda: 0.0
     key = BlockKey(b"k0")
-    control.incoming.append(_start_write_message(9, key, remaining_timeout_ms=100))
+    control.incoming.append(
+        _start_write_message(9, key, remaining_timeout_ms=remaining_ms)
+    )
     if pin_before_deadline:
-        assert (
-            _poll_until(
-                source,
-                lambda _: bool(source._core._remote_fw_dram._sources._pending_pin_ops),
-            )
-            == []
-        )
+        _poll_until(source, lambda _: bool(pinning.pending))
     else:
-        assert deadline_captured.wait(timeout=1)
+        _wait_until(
+            lambda: bool(source._core._remote_fw_dram._dangling_ops.source_writes)
+        )
 
-    now = 2.0
+    now = 0.11  # Both caps expire at receipt + 0.1, not handler entry + 0.1.
     assert _poll_until(source, lambda _: bool(source_agent.sent_notifs)) == []
 
     assert source_agent.xfers == []
@@ -566,7 +822,59 @@ def test_kvcr_start_write_respects_framework_pin_deadline(
         "type": "write_done",
         "op_handle": 9,
         "success": False,
+        "reason": "deadline",
     }
+
+
+def test_start_write_batch_keeps_each_received_deadline(request):
+    source, agent, control, _memory = _pinless_source()
+    agent.state = "DONE"
+    deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
+    assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
+    agent.state = "PROC"
+    request.addfinalizer(lambda: setattr(agent, "state", "DONE"))
+    now = 0.0
+    source._core._clock = lambda: now
+    backend = source._core._remote_fw_dram
+    expired = msgspec.msgpack.decode(
+        _start_write_message(12, b"local", remaining_timeout_ms=100)
+    )
+    expired["move"] = True
+    metadata_handled = []
+
+    def earlier_message(_progress, _payload):
+        nonlocal now
+        now = 0.2
+        metadata_handled.append(True)
+
+    with patch.object(backend, "_handle_target_metadata_ack", earlier_message):
+        # Expired moves must be refused without waiting for owner-side invalidation.
+        with source._core._state_lock:
+            control.incoming.extend(
+                [
+                    msgspec.msgpack.encode({"type": "target_metadata_ack"}),
+                    msgspec.msgpack.encode(expired),
+                    _start_write_message(13, b"local", remaining_timeout_ms=500),
+                    _start_write_message(13, b"local", remaining_timeout_ms=100),
+                    msgspec.msgpack.encode({"type": "target_metadata_ack"}),
+                ]
+            )
+            _wait_until(lambda: len(metadata_handled) == 2)
+            # The expired duplicate must not terminate the already submitted WRITE.
+            assert [_decode_notif(raw) for _, raw in agent.sent_notifs] == [
+                {
+                    "type": "write_done",
+                    "op_handle": 12,
+                    "success": False,
+                    "reason": "deadline",
+                }
+            ]
+            assert len(agent.xfers) == 2
+            assert _decode_notif(agent.xfers[-1][5])["op_handle"] == 13
+            assert not source._core._invalidation_handler._pending
+    agent.state = "DONE"
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    assert source._core._block_record_map[b"local"].local_dram.source_readers == 0
 
 
 @pytest.mark.parametrize("incarnation", [None, "matching", "other"])
@@ -613,49 +921,36 @@ def test_write_probe_fences_write_waiting_on_framework_pin(
     assert len(agent.xfers) == (1 if incarnation == "other" else 0)
 
 
-@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
-def test_stalled_source_refuses_queued_and_future_writes(caplog, log_level) -> None:
-    caplog.set_level(log_level, logger="kvcr.runtime.core")
-    errors = []
-
-    def on_resilience_event(error):
-        errors.append(error)
-        raise error
-
+@pytest.mark.parametrize("active", [False, True])
+def test_fresh_source_write_survives_progress_gap(active):
     agent = FakeNixlAgent(metadata=b"source-md")
     pinning = PendingPrimaryPinning()
     control = FakeBytesControl()
+    agent.state = "DONE"
+    errors = []
     source = _new_kvcr(
-        agent, pinning, control, name="source", on_resilience_event=on_resilience_event
+        agent, pinning, control, name="source", on_resilience_event=errors.append
     )
-
-    stalled_for = 0.0
-    with patch(
-        "kvcr.backends.dangling_ops.time",
-        SimpleNamespace(monotonic=lambda: time.monotonic() + stalled_for),
-    ):
-        for handle in (1, 2):
-            control.incoming.append(
-                _start_write_message(handle, BlockKey(b"k0"), target_agent="target")
-            )
-            if handle == 1:
-                _poll_until(source, lambda _: bool(pinning.searches))
-                stalled_for = 2.0
-                pinning.complete(0)
-                with pytest.raises(RuntimeError, match="source progress stalled"):
-                    _poll_until(source, lambda _: bool(errors))
-            assert _poll_until(source, lambda _: len(agent.sent_notifs) == handle) == []
-            assert not _decode_notif(agent.sent_notifs[-1][1])["success"]
-    assert agent.xfers == []
-    assert pinning.searches == [(BlockKey(b"k0"),)]
-    assert pinning.unpins == ["pin"]
-    assert len(errors) == 1  # A raising callback must not stop native cleanup.
-    assert "timeout: 1000 ms" in str(errors[0])
-    assert "new source writes disabled until restart" in str(errors[0])
-    refusals = [m for m in caplog.messages if "source_transfer_refused " in m]
-    assert bool(refusals) is (log_level == logging.DEBUG)
-    if refusals:
-        assert "reason=source_stalled" in refusals[0]
+    now = 0.0
+    source._core._clock = lambda: now
+    real_monotonic = time.monotonic
+    with patch("time.monotonic", lambda: real_monotonic() + now):
+        control.incoming.append(_write_probe_message(99))
+        _wait_until(lambda: bool(control.sent))
+        if active:
+            control.incoming.append(_start_write_message(1, b"old"))
+            _poll_until(source, lambda _: bool(pinning.pending))
+        now = 2.0
+        if active:
+            pinning.complete(0)
+            _poll_until(source, lambda _: bool(agent.sent_notifs))
+            assert _decode_notif(agent.sent_notifs[0][1])["success"] is False
+        control.incoming.append(_start_write_message(2, b"fresh"))
+        _poll_until(source, lambda _: len(pinning.searches) == 1 + active)
+        pinning.complete(int(active))
+        _poll_until(source, lambda _: bool(agent.xfers))
+    assert _decode_notif(agent.xfers[0][5])["op_handle"] == 2
+    assert errors == []
 
 
 def test_kvcr_close_cleans_pending_pin_operations():
@@ -687,7 +982,12 @@ def test_kvcr_close_cleans_pending_pin_operations():
     source.close()
 
     assert notifications_at_close == [
-        {"type": "write_done", "op_handle": handle, "success": False}
+        {
+            "type": "write_done",
+            "op_handle": handle,
+            "success": False,
+            "reason": "shutdown",
+        }
         for handle in (1, 2)
     ]
     assert agent.xfers == []
@@ -739,7 +1039,9 @@ def test_kvcr_malformed_start_write_notifies_failure(kvcr_caplog, field, value):
 
     assert not pinning.searches
     assert not source_agent.xfers
-    assert _decode_notif(source_agent.sent_notifs[0][1]) == {
+    notification = _decode_notif(source_agent.sent_notifs[0][1])
+    assert notification.pop("reason") in ("malformed", "setup_failed")
+    assert notification == {
         "type": "write_done",
         "op_handle": 6,
         "success": False,
@@ -791,6 +1093,7 @@ def test_malformed_peer_preserves_route(kvcr_caplog, field, cached, with_metadat
             "type": "write_done",
             "op_handle": 6,
             "success": False,
+            "reason": "malformed",
         }
     else:
         assert not agent.sent_notifs
@@ -870,6 +1173,9 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
         source_agent,
         pinning,
         control,
+        KVCRConfig(
+            nixl_agent_name="source", pool_layouts=[("", 16)], enable_telemetry=True
+        ),
         name="source",
         local_dram=(
             LocalDramOptions([("", ctypes.addressof(memory), len(memory))])
@@ -913,7 +1219,14 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
         "type": "write_done",
         "op_handle": 5,
         "success": False,
+        "reason": "create_error" if failure == "initialize" else "transfer_failed",
     }
+    # The source reports its own fault; only the target counts undelivered blocks.
+    records = kvcr.get_stats().records
+    assert ("histogram", DURATION_METRIC, ("source_write", "failed")) in {
+        (kind, name, labels) for kind, name, _, labels in records
+    }
+    assert not any(name == UNSERVED_BLOCKS_METRIC for _, name, _, _ in records)
     assert source_agent.released_xfers == ([] if failure == "initialize" else [1])
     assert not _has_outstanding_operations(kvcr)
 
@@ -1231,6 +1544,7 @@ def test_framework_reacquisition_waits_for_pin_release(expires: bool) -> None:
             "type": "write_done",
             "op_handle": 2,
             "success": False,
+            "reason": "deadline",
         }
         assert pinning.searches == [(key,)]
 
@@ -1292,10 +1606,15 @@ def test_framework_pin_poll_failures_are_logged_without_escaping(kvcr_caplog):
     assert any("framework pin result polling failed" in message for message in warnings)
 
 
-def test_kvcr_source_poll_failure_waits_for_quiescence_and_is_logged(kvcr_caplog):
+@pytest.mark.parametrize("ending", ["cleanup", "shutdown", "disconnect"])
+def test_kvcr_source_poll_failure_waits_for_quiescence_and_is_logged(
+    kvcr_caplog, ending
+):
     class RaisingAgent(FakeNixlAgent):
         def check_xfer_state(self, handle):
             if self.state != "DONE":
+                if ending == "disconnect":
+                    raise nixlRemoteDisconnectError("gone")
                 raise RuntimeError("boom")
             return self.state
 
@@ -1304,6 +1623,8 @@ def test_kvcr_source_poll_failure_waits_for_quiescence_and_is_logged(kvcr_caplog
     control = FakeBytesControl()
     key = BlockKey(b"k0")
     kvcr = _new_kvcr(source_agent, pinning, control, name="source")
+    now = 0.0
+    kvcr._core._clock = lambda: now
 
     control.incoming.append(_start_write_message(5, key))
     _poll_until(
@@ -1313,16 +1634,37 @@ def test_kvcr_source_poll_failure_waits_for_quiescence_and_is_logged(kvcr_caplog
             for rec in kvcr_caplog.records
         ),
     )
+    if ending == "disconnect":
+        # Terminal at once, with no earlier cause to retain.
+        _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
+        notices = [_decode_notif(raw) for _, raw in source_agent.sent_notifs]
+        assert [n["reason"] for n in notices] == ["transfer_failed"]
+        return
     assert source_agent.released_xfers == []
     assert pinning.unpins == []
-    source_agent.state = "DONE"
-    assert _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr)) == []
+    # Cleanup past the deadline must not change the cause already reported.
+    now = 1e6
+    if ending == "shutdown":
+        # Nor may shutdown replace a recorded cause.
+        kvcr._core._progress._submissions.put(_STOP)
+        _wait_until(lambda: kvcr._core._progress._startup_stage == "cleanup")
+        source_agent.state = "DONE"
+        kvcr.close()
+    else:
+        source_agent.state = "DONE"
+        assert _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr)) == []
     assert source_agent.released_xfers == [1]
     assert pinning.unpins == ["pin"]
-    assert _decode_notif(source_agent.sent_notifs[-1][1]) == {
+    notices = [_decode_notif(raw) for _, raw in source_agent.sent_notifs]
+    assert [(n.get("terminal", True), n["reason"]) for n in notices] == [
+        (False, "transfer_failed"),
+        (True, "transfer_failed"),
+    ]
+    assert notices[-1] == {
         "type": "write_done",
         "op_handle": 5,
         "success": False,
+        "reason": "transfer_failed",
     }
     warnings = [rec for rec in kvcr_caplog.records if rec.levelno == logging.WARNING]
     assert any("transfer progress failed" in rec.getMessage() for rec in warnings)
@@ -1410,7 +1752,10 @@ def test_pending_pin_waiters_share_partial_results_and_request_uncovered_keys(
     _poll_until(source, lambda _: not _has_outstanding_operations(source))
 
 
-def test_source_telemetry_precedes_release_and_is_not_duplicated() -> None:
+@pytest.mark.parametrize("evict_on_finish", [False, True])
+def test_source_telemetry_precedes_release_and_is_not_duplicated(
+    evict_on_finish,
+) -> None:
     """Telemetry is captured once before a transfer handle is released."""
 
     class LifecycleAgent(FakeNixlAgent):
@@ -1434,7 +1779,9 @@ def test_source_telemetry_precedes_release_and_is_not_duplicated() -> None:
     agent.state = "DONE"
     pinning = FakePrimaryPinning()
     control = FakeBytesControl()
-    control.incoming.append(_start_write_message(15, BlockKey(b"k0")))
+    request = _decode_control_message(_start_write_message(15, BlockKey(b"k0")))
+    request["move"] = evict_on_finish
+    control.incoming.append(msgspec.msgpack.encode(request))
     source = _new_kvcr(
         agent,
         pinning,
@@ -1448,6 +1795,7 @@ def test_source_telemetry_precedes_release_and_is_not_duplicated() -> None:
     )
 
     assert _poll_until(source, lambda _: pinning.unpins == ["pin"]) == []
+    assert not _has_outstanding_operations(source)  # Framework-only writes need no ACK.
     assert agent.lifecycle == [
         ("telemetry", 1),
         ("release", 1),
@@ -1484,11 +1832,15 @@ def test_source_telemetry_precedes_release_and_is_not_duplicated() -> None:
     [("abc", (0, 1, 2)), ("ca", (2, 0)), ("x", ())],
     ids=["whole", "partial", "unknown"],
 )
+@pytest.mark.parametrize("g2_only", [False, True])
 def test_a_resumed_write_holds_a_pin_another_operation_acquired(
-    parts, selected
+    parts, selected, g2_only
 ) -> None:
-    """fw_mem belongs to the block, so two writes can want the same pin."""
+    """fw_mem belongs to the block; G2-only writes must not borrow its pin."""
+    if g2_only:
+        selected = ()
     backend = object.__new__(_RemoteFWDram)
+    backend._framework_pinning = True
     kvcr = object.__new__(_KVCRCore)
     kvcr._block_record_map = {}
     kvcr._framework_pin_keys = {}
@@ -1525,6 +1877,7 @@ def test_a_resumed_write_holds_a_pin_another_operation_acquired(
         op_id=("source", 1),
         keys=frozenset((key,)),
         framework_pins={stale},
+        g2_only=g2_only,
     )
     backend._sources._source_pin_ops[("source", 1)] = waiting
 
@@ -1815,7 +2168,7 @@ def test_start_write_refusal_names_why(incarnation, with_metadata, stopping, rea
             return []
         delivered.append(True)
         progress._stop_requested = stopping
-        return [msgspec.msgpack.encode(payload)]
+        return [(msgspec.msgpack.encode(payload), control._clock())]
 
     def refusals():
         return [

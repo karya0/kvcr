@@ -14,7 +14,7 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
@@ -22,16 +22,15 @@ from typing import TYPE_CHECKING, Any, cast
 import msgspec
 
 from .. import _nvtx
-from ..config import KeyAdapter, RemoteFWDramOptions
+from ..config import RemoteFWDramOptions
 from ..runtime.core import (
     DURATION_METRIC,
     TRANSFER_BYTES_METRIC,
+    UNSERVED_BLOCKS_METRIC,
     _validate_memory_regions,
     logger,
 )
 from ..runtime.progress import (
-    _FAILED_RESULT,
-    _SUCCESS_RESULT,
     _KVCRProgress,
     _OpId,
     _RegionMaps,
@@ -40,14 +39,21 @@ from ..runtime.progress import (
 from ..types import (
     BlockKey,
     CacheTier,
+    OpEntryResult,
     OpHandle,
+    Reason,
 )
 from .dangling_ops import _DanglingOps, _SourceWriteStatus
 from .remote_ops import (
     _CONTROL_DECODER,
     _ControlMessage,
     _decode_notif,
+    _failed_result,
+    _Invalidate,
+    _KeysToFetch,
+    _known_reason,
     _NvtxState,
+    _outcome,
     _PeerMessage,
     _SourceWriteOp,
     _SourceWriteState,
@@ -57,6 +63,7 @@ from .remote_ops import (
     _TargetPullOp,
     _TargetPullState,
     _write_done_notif,
+    _WriteAccepted,
     _WriteProbe,
     _WriteProbeAck,
     _WriteRefused,
@@ -65,6 +72,7 @@ from .remote_sources import _RemoteSources, _SourcePinOp
 
 if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
+    from .local_dram import _NamedSource
 
 
 @dataclass(frozen=True)
@@ -72,6 +80,7 @@ class _RequestHint:
     source: str | None
     block_hashes: frozenset[int]
     submitted_at: float | None
+    evict_on_finish: bool = False
     failed: bool = False
     missing_keys: frozenset[BlockKey] = frozenset()
     trace: _nvtx._LifecycleTrace | None = field(default=None, repr=False, compare=False)
@@ -99,7 +108,6 @@ class _RemoteFWDram:
         self,
         kvcr: "_KVCRCore",
         options: RemoteFWDramOptions,
-        key_adapter: KeyAdapter | None,
     ) -> None:
         if options.metadata_retry_interval_ms <= 0:
             raise ValueError("metadata_retry_interval_ms must be positive")
@@ -126,7 +134,6 @@ class _RemoteFWDram:
             )
         self._kvcr = kvcr
         self._options = options
-        self._key_adapter = key_adapter
         self._nvtx = _nvtx.create_tracer()
 
         # Main-thread state: request hints, source ownership, and progress state.
@@ -148,6 +155,9 @@ class _RemoteFWDram:
         self._published_remote_count = 0
         self._metadata_acked_sources: set[str] = set()
         self._metadata_retry_after: dict[str, float] = {}
+        # When each source last answered this target, pruned once stale.
+        self._source_answered_at: dict[str, float] = {}
+        self._source_answers_pruned_at = 0.0
         self._refused_writes: dict[_OpId, dict[str, Any]] = {}
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
@@ -162,6 +172,8 @@ class _RemoteFWDram:
         src: str | None,
         block_hashes: frozenset[int],
         request_id: str | None,
+        *,
+        evict_on_finish: bool = False,
     ) -> None:
         kvcr = self._kvcr
         if request_id is not None:
@@ -172,9 +184,16 @@ class _RemoteFWDram:
                     previous.trace.mark(
                         "hint.rejected",
                         status=_nvtx.Status.REJECTED,
-                        reason=_nvtx.Reason.HINT_CONFLICT,
+                        reason=Reason.HINT_CONFLICT,
                     )
                 return
+            if previous is not None and previous.evict_on_finish != evict_on_finish:
+                logger.debug(
+                    "KV hint eviction change ignored by existing operations; "
+                    "request_id=%s evict_on_finish=%s; applies to new operations",
+                    request_id,
+                    evict_on_finish,
+                )
             trace = None
             if self._nvtx is not None:
                 trace = self._nvtx.lifecycle(
@@ -187,6 +206,7 @@ class _RemoteFWDram:
             self._request_hints[request_id] = _RequestHint(
                 source=src,
                 block_hashes=block_hashes,
+                evict_on_finish=evict_on_finish,
                 submitted_at=(
                     previous.submitted_at
                     if previous is not None and previous.submitted_at is not None
@@ -200,7 +220,7 @@ class _RemoteFWDram:
     def query(self, key: BlockKey, request_id: str) -> bool:
         """Return whether ``key`` matches the request's remote hint."""
         request_hint = self._request_hints.get(request_id)
-        adapter = self._key_adapter
+        adapter = self._kvcr._key_adapter
         if (
             request_hint is None
             or request_hint.source is None
@@ -209,12 +229,20 @@ class _RemoteFWDram:
             or adapter is None
         ):
             return False
+        # Evict-on-fetch is limited to advertised keys.
         if (
-            not self._options.opportunistic_query
-            and adapter.encode_to_router(key) not in request_hint.block_hashes
-        ):
+            request_hint.evict_on_finish or not self._options.opportunistic_query
+        ) and adapter.encode_to_router(key) not in request_hint.block_hashes:
             return False
         return True
+
+    def evicts_on_finish(
+        self, request_id: str | None, named: "_NamedSource | None"
+    ) -> bool:
+        if named is not None:
+            return named.move_keys is not None
+        hint = self._request_hints.get(request_id)
+        return hint is not None and hint.evict_on_finish and not hint.failed
 
     def _start_target_pull(
         self,
@@ -224,26 +252,70 @@ class _RemoteFWDram:
         op_handle: OpHandle,
         *,
         local_fill: bool,
-    ) -> bool:
+        evict_on_finish: bool,
+        named_source: "_NamedSource | None" = None,
+    ) -> str | None:
+        """Start the pull, or return why it cannot start."""
         kvcr = self._kvcr
         started_at = kvcr._timer()
         scope = "remote_fetch" if local_fill else "remote_deliver"
-        current_hint = (
-            self._request_hints.get(request_id) if request_id is not None else None
-        )
-        if current_hint is not None and (
-            current_hint.failed or current_hint.missing_keys.issuperset(blocks)
-        ):
-            kvcr._record_duration(scope, started_at, "failed")
-            return False
-
-        if current_hint is None or current_hint.source is None:
-            kvcr._record_duration(scope, started_at, "failed")
-            return False
-        keys = tuple(key for key in blocks if key not in current_hint.missing_keys)
-        kvcr._record_duration("hint_wait", current_hint.submitted_at, "complete")
-        if request_id is not None:
-            self._request_hints[request_id] = replace(current_hint, submitted_at=None)
+        current_hint = None
+        # Keys left out of the request, kept so a failed pull still reports why.
+        unserved: dict[BlockKey, str] = {}
+        if named_source is not None:
+            source, keys = named_source.source, tuple(blocks)
+        else:
+            current_hint = self._request_hints.get(request_id)
+            if current_hint is not None and (
+                current_hint.failed or current_hint.missing_keys.issuperset(blocks)
+            ):
+                return self._reject_pull(
+                    scope,
+                    started_at,
+                    blocks,
+                    Reason.HINT_INVALIDATED
+                    if current_hint.failed
+                    else Reason.REMEMBERED_MISS,
+                )
+            if current_hint is None or current_hint.source is None:
+                return self._reject_pull(
+                    scope, started_at, blocks, Reason.HINT_UNAVAILABLE
+                )
+            source = current_hint.source
+            keys = (
+                tuple(key for key in blocks if key not in current_hint.missing_keys)
+                if current_hint.missing_keys
+                else tuple(blocks)
+            )
+            if evict_on_finish:
+                keys = tuple(key for key in keys if self.query(key, request_id))
+                if not keys:
+                    # Keep remembered misses distinct from unadvertised keys.
+                    return self._reject_pull(
+                        scope,
+                        started_at,
+                        blocks,
+                        Reason.HINT_UNAVAILABLE,
+                        remembered=sum(
+                            key in current_hint.missing_keys for key in blocks
+                        ),
+                    )
+            if len(keys) != len(blocks):
+                kept = set(keys)
+                unserved = {
+                    key: Reason.REMEMBERED_MISS.value
+                    if key in current_hint.missing_keys
+                    else Reason.HINT_UNAVAILABLE.value
+                    for key in blocks
+                    if key not in kept
+                }
+            if current_hint.submitted_at is not None:
+                self._request_hints[request_id] = replace(
+                    current_hint, submitted_at=None
+                )
+                kvcr._record_duration(
+                    "hint_wait", current_hint.submitted_at, "complete"
+                )
 
         op = _TargetPullOp(
             state=_TargetPullState.START_WRITE,
@@ -252,17 +324,23 @@ class _RemoteFWDram:
             started_at=started_at,
             deadline=deadline,
             op_id=("target", op_handle),
-            remote_ctrl_ep=current_hint.source,
+            remote_ctrl_ep=source,
             _backend=self,
             ordered_keys=keys,
             dst_descriptors=tuple(tuple(blocks[key]) for key in keys),
-            request_id=request_id,
+            # Explicit operations have no request advice to update on completion.
+            request_id=request_id if current_hint is not None else None,
+            move=evict_on_finish,
+            g2_only=named_source is not None,
+            unserved=unserved,
             key_layout=(
                 kvcr._block_record_map[keys[0]].local_dram.key_layout
                 if local_fill
                 else ()
             ),
         )
+        if named_source is not None and named_source.move_keys is not None:
+            named_source.move_keys.difference_update(keys)
         if self._nvtx is not None:
             op.trace = self._nvtx.operation(
                 kvcr,
@@ -270,12 +348,14 @@ class _RemoteFWDram:
                 blocks,
                 request_id,
                 local_fill=local_fill,
-                hint_trace_id=current_hint.trace.trace_id
-                if current_hint.trace is not None
-                else 0,
+                hint_trace_id=(
+                    current_hint.trace.trace_id
+                    if current_hint is not None and current_hint.trace is not None
+                    else 0
+                ),
                 range_name="target.remote",
             )
-            if current_hint.trace is not None:
+            if current_hint is not None and current_hint.trace is not None:
                 current_hint.trace.mark("hint.used", op_handle=op_handle)
             if op.trace is not None:
                 op.trace.mark("target.queued")
@@ -286,21 +366,46 @@ class _RemoteFWDram:
                 scope,
                 request_id,
                 op_handle,
-                current_hint.source,
+                source,
                 len(keys),
                 kvcr._descriptor_bytes(chain.from_iterable(op.dst_descriptors)),
             )
         try:
-            kvcr._add_block_dependencies(op, new_operation=True)
+            if local_fill:
+                kvcr._add_block_dependencies(op, new_operation=True)
+            else:
+                # Nothing reads block records for keys that are only delivered.
+                kvcr._outstanding_operations += 1
             kvcr._progress.submit(op)
         except Exception:
             if op.trace is not None:
-                op.trace.reject("target.queued.rejected", _nvtx.Reason.SUBMIT_REJECTED)
+                op.trace.reject("target.queued.rejected", Reason.SUBMIT_REJECTED)
                 op.trace.end("target.remote")
             raise
         if not local_fill and request_id is not None:
             kvcr._remote_delivery_keys.setdefault(request_id, set()).update(keys)
-        return True
+        return None
+
+    def _reject_pull(
+        self,
+        scope: str,
+        started_at: float | None,
+        blocks: Collection[BlockKey],
+        reason: Reason,
+        remembered: int = 0,
+    ) -> str:
+        self._kvcr._record_duration(scope, started_at, _outcome(reason.value))
+        stats = self._kvcr._stats
+        if stats is not None:
+            for count, why in (
+                (remembered, Reason.REMEMBERED_MISS),
+                (len(blocks) - remembered, reason),
+            ):
+                if count:
+                    stats.increase_counter(
+                        UNSERVED_BLOCKS_METRIC, count, (scope, why.value)
+                    )
+        return reason.value
 
     def deliver(
         self,
@@ -314,20 +419,23 @@ class _RemoteFWDram:
         if not blocks:
             kvcr._complete(op_handle, {})
             return
-        if self._start_target_pull(
+        evict = self.evicts_on_finish(request_id, None)
+        reason = self._start_target_pull(
             blocks,
             request_id,
             deadline,
             op_handle,
             local_fill=False,
-        ):
+            evict_on_finish=evict,
+        )
+        if reason is None:
             return
         trace = kvcr._nvtx_operations.get(op_handle)
         if trace is not None:
-            trace.reject("target.hint_unavailable", _nvtx.Reason.HINT_UNAVAILABLE)
+            trace.reject("target.rejected", _nvtx.reason_from_name(reason))
         kvcr._complete(
             op_handle,
-            dict.fromkeys(blocks, _FAILED_RESULT),
+            dict.fromkeys(blocks, _failed_result(reason)),
         )
 
     def fetch(
@@ -337,14 +445,20 @@ class _RemoteFWDram:
         deadline: float,
         *,
         op_handle: OpHandle,
-    ) -> bool:
-        return self._start_target_pull(
+        evict_on_finish: bool,
+        named_source: "_NamedSource | None" = None,
+    ) -> OpEntryResult | None:
+        """Start a local fill, or return the result for every key if it cannot."""
+        reason = self._start_target_pull(
             blocks,
             request_id,
             deadline,
             op_handle,
             local_fill=True,
+            evict_on_finish=evict_on_finish,
+            named_source=named_source,
         )
+        return None if reason is None else _failed_result(reason)
 
     def poll_main(self, items: Collection[object]) -> None:
         self._sources.retry_releases()
@@ -359,11 +473,13 @@ class _RemoteFWDram:
                         raise RuntimeError(
                             "non-local target pull is waiting for terminal state"
                         )
-                    self._kvcr._discard_local_dram_fill(item.keys)
+                    self._kvcr._discard_local_dram_fill(
+                        item.keys, failures=item.key_results()
+                    )
                 elif item.state is _TargetPullState.QUARANTINED:
                     self._finish_target_pull(item)
                 elif item.state is _TargetPullState.FINISHED and item.uncertain:
-                    self._kvcr._remove_block_dependencies(item)
+                    self._release_target_dependencies(item)
                     if item.local_fill:
                         self._kvcr._complete_local_dram_fill(item.keys, success=False)
                 elif item.state is _TargetPullState.FINISHED:
@@ -375,6 +491,14 @@ class _RemoteFWDram:
                     )
             elif isinstance(item, _ProgressUpdate):
                 self._apply_progress_update(item)
+            elif isinstance(item, _Invalidate):
+                # The destination holds these keys; drop eligible local copies.
+                self._kvcr._invalidation_handler.submit(
+                    item.keys, key_layout=item.key_layout
+                )
+            elif isinstance(item, _KeysToFetch):
+                # A source resolved its hashes; fetch them once outside the lock.
+                self._kvcr._independent_hint_handler.receive(item)
             else:
                 raise TypeError(f"unsupported KVCR main item: {type(item)!r}")
         if not self._closed:
@@ -398,9 +522,7 @@ class _RemoteFWDram:
         self._closed = True
         for hint in self._request_hints.values():
             if hint.trace is not None:
-                hint.trace.mark(
-                    "hint.discarded", once=True, reason=_nvtx.Reason.SHUTDOWN
-                )
+                hint.trace.mark("hint.discarded", once=True, reason=Reason.SHUTDOWN)
         self._request_hints.clear()
         self._sources.close()
 
@@ -417,7 +539,7 @@ class _RemoteFWDram:
             if caller_trace is not None and op.trace is not None:
                 caller_trace.failure_reason = op.trace.failure_reason
             if op.state is not _TargetPullState.QUARANTINED:
-                kvcr._remove_block_dependencies(op)
+                self._release_target_dependencies(op)
             completed_keys = op.completed_keys if op.success else set()
             if kvcr._key_history_enabled:
                 kvcr._log_key_history(
@@ -437,33 +559,51 @@ class _RemoteFWDram:
             ):
                 self._request_hints[op.request_id] = replace(
                     hint,
-                    missing_keys=(hint.missing_keys | op.keys) - completed_keys,
+                    missing_keys=hint.missing_keys.union(op.ordered_keys)
+                    - completed_keys,
                 )
             if op.local_fill:
                 if op.state is _TargetPullState.QUARANTINED:
                     # DISCARDING already failed callers, but still owns the slots.
                     return
+                accepted_keys = []
                 if completed_keys:
-                    kvcr._complete_local_dram_fill(
+                    accepted_keys = kvcr._complete_local_dram_fill(
                         tuple(key for key in op.ordered_keys if key in completed_keys),
                         success=True,
                     )
-                if completed_keys != op.keys:
-                    kvcr._complete_local_dram_fill(
-                        op.keys - completed_keys,
-                        success=False,
+                # A fully served fill has no failures, so build no results for it.
+                if len(completed_keys) != len(op.keys):
+                    failures = {
+                        key: result
+                        for key, result in op.key_results().items()
+                        if not result.success
+                    }
+                    if failures:
+                        kvcr._complete_local_dram_fill(
+                            failures.keys(), success=False, failures=failures
+                        )
+            else:
+                accepted_keys = completed_keys
+                kvcr._complete(cast(OpHandle, op.op_id[1]), op.key_results())
+            if op.move:
+                kvcr._progress.submit(
+                    _WriteAccepted(
+                        op_handle=op.op_id[1],
+                        keys=tuple(accepted_keys),
+                        source_incarnation=op.source_incarnation,
+                        source_control_endpoint=op.remote_ctrl_ep,
                     )
-                return
-            kvcr._complete(
-                cast(OpHandle, op.op_id[1]),
-                {
-                    key: _SUCCESS_RESULT if key in completed_keys else _FAILED_RESULT
-                    for key in op.keys
-                },
-            )
+                )
         finally:
             if trace is not None:
                 trace.tracer.pop(pushed)
+
+    def _release_target_dependencies(self, op: _TargetPullOp) -> None:
+        if op.local_fill:
+            self._kvcr._remove_block_dependencies(op)
+        else:
+            self._kvcr._outstanding_operations -= 1
 
     # -------------------------------------------------------------------------
     # Progress-thread lifecycle and control transport.
@@ -479,10 +619,13 @@ class _RemoteFWDram:
     def poll_progress(
         self, progress: _KVCRProgress, submissions: list[object]
     ) -> tuple[dict[object, object], bool]:
-        self._dangling_ops.begin_poll()
         observed_work = bool(submissions)
         for item in submissions:
             if isinstance(item, _TargetMetadataRequest):
+                if self._source_quiet(item.endpoint, self._kvcr._clock()):
+                    # An old ack says nothing about whether the source still
+                    # answers; ask again so the answer overlaps scheduling.
+                    self._metadata_acked_sources.discard(item.endpoint)
                 if (
                     item.endpoint in self._metadata_acked_sources
                     or self._kvcr._clock()
@@ -490,6 +633,14 @@ class _RemoteFWDram:
                 ):
                     continue
                 self._send_control(progress, item.endpoint, _TargetMetadata())
+            elif isinstance(item, (_Invalidate, _KeysToFetch, _WriteAccepted)):
+                # One-way: no reply is awaited and no public result depends on it.
+                if not self._send_control(progress, item.source_control_endpoint, item):
+                    logger.warning(
+                        "KVCR %s could not reach %s",
+                        item.__struct_config__.tag,
+                        item.source_control_endpoint,
+                    )
             else:
                 raise TypeError(f"unsupported KVCR progress item: {type(item)!r}")
 
@@ -500,6 +651,11 @@ class _RemoteFWDram:
             observed_work |= self._retry_local_sources(progress)
         # Only terminal notifications outrank a refusal for the same operation.
         events = self._poll_notifications(progress)
+        for op_id in events:
+            op = progress._in_flight_ops.get(op_id)
+            if isinstance(op, _TargetPullOp):
+                self._source_answered(op.remote_ctrl_ep)
+        self._prune_source_answers()
         for op_id, refusal in self._refused_writes.items():
             native = events.get(op_id, {})
             if not native.get("terminal") and not (
@@ -509,6 +665,11 @@ class _RemoteFWDram:
         self._refused_writes.clear()
         observed_work |= bool(events)
         return events, observed_work
+
+    def needs_progress_poll(self) -> bool:
+        # A source waiting out reader contention retries only when polled: releasing
+        # the reader lock does not wake the progress thread.
+        return bool(self._pending_local_sources)
 
     def flush_progress(self) -> list[object]:
         remote_count = len(self._remote_agents_by_target)
@@ -531,7 +692,13 @@ class _RemoteFWDram:
         for (target, handle), status in self._dangling_ops.source_writes.items():
             cached = self._remote_agents_by_target.get(target)
             if not status.submitted and cached is not None:
-                self._send_write_done(self._kvcr._progress, cached[1], handle, False)
+                self._send_write_done(
+                    self._kvcr._progress,
+                    cached[1],
+                    handle,
+                    False,
+                    reason=Reason.SHUTDOWN.value,
+                )
         self._pending_local_sources.clear()
         close_control = getattr(self._control, "close", None)
         if close_control is not None:
@@ -546,7 +713,7 @@ class _RemoteFWDram:
             logger.warning("KVCR control receive failed", exc_info=True)
             return False
         handled = False
-        for message in messages:
+        for message, received_at in messages:
             try:
                 payload = _CONTROL_DECODER.decode(message)
             except msgspec.ValidationError as error:
@@ -555,8 +722,26 @@ class _RemoteFWDram:
             except (TypeError, msgspec.DecodeError):
                 continue
             handled_at = self._kvcr._timer()
+            if isinstance(payload, (_TargetMetadataAck, _WriteRefused, _WriteProbeAck)):
+                # Replies name the endpoint this target addressed.
+                self._source_answered(payload.sender_control_endpoint)
             if isinstance(payload, _StartWrite):
-                self._handle_start_write(progress, payload)
+                self._handle_start_write(progress, payload, received_at)
+            elif isinstance(payload, (_Invalidate, _KeysToFetch)):
+                # Owner-thread work: the main poll applies or starts it.
+                self._progress_outbound.append(payload)
+            elif isinstance(payload, _WriteAccepted):
+                status = self._dangling_ops.source_writes.get(
+                    (payload.target_agent, payload.op_handle)
+                )
+                if (
+                    status is not None
+                    and status.accepted_keys is None
+                    and payload.sender_incarnation
+                    and payload.sender_incarnation == status.target_incarnation
+                    and payload.source_incarnation == self._dangling_ops.incarnation
+                ):
+                    status.accepted_keys = set(payload.keys)
             elif isinstance(payload, _TargetMetadata):
                 self._handle_target_metadata(progress, payload)
             elif isinstance(payload, _TargetMetadataAck):
@@ -587,13 +772,22 @@ class _RemoteFWDram:
             return False
         payload.target_agent = kvcr.nixl_agent_name
         payload.sender_incarnation = self._dangling_ops.incarnation
-        sender_endpoint = getattr(self._control, "endpoint", None)
-        if isinstance(sender_endpoint, str) and payload.sender_control_endpoint is None:
+        sender_endpoint = self._control.endpoint
+        if sender_endpoint is not None and payload.sender_control_endpoint is None:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, _TargetMetadataAck):
             payload.source_control_endpoint = endpoint
         includes_metadata = (
-            not isinstance(payload, (_TargetMetadataAck, _WriteRefused))
+            not isinstance(
+                payload,
+                (
+                    _TargetMetadataAck,
+                    _WriteRefused,
+                    _Invalidate,
+                    _KeysToFetch,
+                    _WriteAccepted,
+                ),
+            )
             and endpoint not in self._metadata_acked_sources
             and (
                 isinstance(payload, (_TargetMetadata, _StartWrite))
@@ -613,6 +807,8 @@ class _RemoteFWDram:
         )
         if not sent:
             self._invalidate_control_peer(endpoint)
+            # A source we could not reach must answer again before a start_write.
+            self._source_answered_at.pop(endpoint, None)
             return False
         if includes_metadata:
             self._metadata_retry_after[endpoint] = (
@@ -623,6 +819,38 @@ class _RemoteFWDram:
     def _invalidate_control_peer(self, endpoint: str) -> None:
         self._metadata_acked_sources.discard(endpoint)
         self._metadata_retry_after.pop(endpoint, None)
+
+    def _source_answered(self, endpoint: str | None) -> None:
+        if endpoint:
+            self._source_answered_at[endpoint] = self._kvcr._clock()
+
+    def _source_quiet(self, endpoint: str, now: float) -> bool:
+        """Whether ``endpoint`` must answer before a start_write is sent to it."""
+        if self._control is None or self._control.endpoint is None:
+            # Without a return address of our own, no answer can arrive.
+            return False
+        # A metadata exchange counts as current for as long as it would go
+        # without a resend.
+        return (
+            now - self._source_answered_at.get(endpoint, -math.inf)
+            >= self._options.metadata_retry_interval_ms / 1000
+        )
+
+    def _prune_source_answers(self) -> None:
+        if not self._source_answered_at:
+            return
+        # Past the window an entry no longer skips the handshake, so dropping it
+        # changes nothing and keeps departed endpoints from accumulating.
+        now = self._kvcr._clock()
+        window = self._options.metadata_retry_interval_ms / 1000
+        if 0 <= now - self._source_answers_pruned_at < window:
+            return
+        self._source_answers_pruned_at = now
+        self._source_answered_at = {
+            endpoint: answered
+            for endpoint, answered in self._source_answered_at.items()
+            if now - answered < window
+        }
 
     def _handle_target_metadata(
         self, progress: _KVCRProgress, payload: _TargetMetadata
@@ -655,7 +883,8 @@ class _RemoteFWDram:
             self._dangling_ops.sources.pop(endpoint, None)
         incarnation = payload.sender_incarnation
         if (
-            payload.reason in ("metadata_required", "source_restarted")
+            payload.reason
+            in (Reason.METADATA_REQUIRED.value, Reason.SOURCE_RESTARTED.value)
             and incarnation
             and not op.retried
             and op.state is _TargetPullState.WAITING_WRITE_DONE
@@ -671,7 +900,11 @@ class _RemoteFWDram:
         # failed write_done and safe to act on even from WAITING_TERMINAL. Deliberately
         # unauthenticated: a "resend it" signal on a channel already trusted to let a
         # start_write make a source write.
-        self._refused_writes[("target", op_handle)] = {"success": False}
+        self._refused_writes[("target", op_handle)] = {
+            "success": False,
+            # Any refusal is an abort; an unrecognised reason is still a refusal.
+            "reason": _known_reason(payload.reason) or Reason.REFUSED.value,
+        }
 
     def _handle_target_metadata_ack(
         self, progress: _KVCRProgress, payload: _TargetMetadataAck
@@ -724,11 +957,16 @@ class _RemoteFWDram:
     # -------------------------------------------------------------------------
 
     def _handle_start_write(
-        self, progress: _KVCRProgress, payload: _StartWrite
+        self, progress: _KVCRProgress, payload: _StartWrite, received_at: float
     ) -> None:
         started_at = self._kvcr._timer()
-        received_at = self._kvcr._clock()
         op_handle = payload.op_handle
+        if (
+            payload.move
+            and payload.sender_incarnation == self._dangling_ops.incarnation
+        ):
+            self._refuse_start_write(progress, payload, op_handle, "self_source")
+            return
         remaining_timeout_ms = payload.remaining_timeout_ms
         keys = payload.keys
         dst_descriptors = payload.dst_descriptors
@@ -740,7 +978,9 @@ class _RemoteFWDram:
             or len(keys) != len(dst_descriptors)
         ):
             logger.warning("KVCR malformed start_write op=%d", op_handle)
-            self._notify_start_write_failure(progress, payload, op_handle)
+            self._notify_start_write_failure(
+                progress, payload, op_handle, Reason.MALFORMED.value
+            )
             return
 
         remaining_timeout_ms = min(
@@ -755,12 +995,8 @@ class _RemoteFWDram:
             target_agent, remote_agent = self._remote_agent(
                 progress, payload, fallback_target=fallback_target
             )
-            for descriptors in dst_descriptors:
-                self._kvcr._validate_descriptors(
-                    descriptors,
-                    regions=self._remote_agents_by_target[target_agent][2],
-                    agent_name=target_agent,
-                )
+            if self._framework_pinning:
+                self._validate_destinations(target_agent, dst_descriptors)
             self._ack_target_metadata(progress, payload)
         except _RemoteAgentCleanupError:
             raise
@@ -768,23 +1004,39 @@ class _RemoteFWDram:
             logger.warning(
                 "KVCR start_write setup failed for op=%d", op_handle, exc_info=True
             )
-            self._notify_start_write_failure(progress, payload, op_handle)
+            self._notify_start_write_failure(
+                progress, payload, op_handle, Reason.SETUP_FAILED.value
+            )
             return
 
         write_id = (target_agent, OpHandle(op_handle))
         if status := self._dangling_ops.source_writes.get(write_id):
             if status.cancel_requested and not status.submitted:
-                self._send_write_done(progress, remote_agent, op_handle, False)
+                self._send_write_done(
+                    progress,
+                    remote_agent,
+                    op_handle,
+                    False,
+                    reason=Reason.CANCELLED.value,
+                )
             return
         expected = payload.source_incarnation
         if expected is not None and expected != self._dangling_ops.incarnation:
             # Another process was quoted: refuse pre-submit so the target retries
             # once quoting us, instead of failing the request natively.
-            self._refuse_start_write(progress, payload, op_handle, "source_restarted")
+            self._refuse_start_write(
+                progress, payload, op_handle, Reason.SOURCE_RESTARTED.value
+            )
             return
-        if progress._stop_requested or not self._dangling_ops.check_source_progress():
+        # Duplicate requests above must not terminate an already submitted write.
+        # Refuse expiry before claiming sources or handing a move to the owner.
+        if progress._stop_requested or self._kvcr._clock() >= deadline:
+            reason = (
+                Reason.STOPPING.value
+                if progress._stop_requested
+                else Reason.DEADLINE.value
+            )
             if logger.isEnabledFor(logging.DEBUG):
-                reason = "stopping" if progress._stop_requested else "source_stalled"
                 logger.debug(
                     "KVCR_EVENT source_transfer_refused op=%d target=%s "
                     "blocks=%d reason=%s expected_incarnation=%s incarnation=%s",
@@ -795,21 +1047,30 @@ class _RemoteFWDram:
                     expected,
                     self._dangling_ops.incarnation,
                 )
-            self._send_write_done(progress, remote_agent, op_handle, False)
+            self._send_write_done(
+                progress, remote_agent, op_handle, False, reason=reason
+            )
             return
-        self._dangling_ops.source_writes[write_id] = _SourceWriteStatus()
+        self._dangling_ops.source_writes[write_id] = _SourceWriteStatus(
+            target_incarnation=payload.sender_incarnation
+        )
         op_id = ("source", self._next_source_op_id)
         self._next_source_op_id += 1
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "KVCR_EVENT source_transfer_requested op=%d source_op=%d target=%s "
-                "blocks=%d bytes=%d",
+                "blocks=%d bytes=%s",
                 op_handle,
                 op_id[1],
                 target_agent,
                 len(keys),
-                self._kvcr._descriptor_bytes(chain.from_iterable(dst_descriptors)),
+                # Pinless destinations are validated later; don't inspect them.
+                (
+                    self._kvcr._descriptor_bytes(chain.from_iterable(dst_descriptors))
+                    if self._framework_pinning
+                    else "unvalidated"
+                ),
             )
 
         source_write = _SourceWriteOp(
@@ -824,6 +1085,7 @@ class _RemoteFWDram:
             dst_descriptors=dst_descriptors,
             local_sources=(),
             _backend=self,
+            g2_only=payload.g2_only,
             route=(target_agent, self._route_generation.get(target_agent, 0)),
             nvtx_state=_NvtxState(
                 requested_blocks=len(keys),
@@ -832,6 +1094,12 @@ class _RemoteFWDram:
             if self._nvtx is not None
             else None,
         )
+        if payload.move and payload.g2_only:
+            # A move closes owner-side admission for its keys, so the owner
+            # thread admits it; the write itself still runs on progress.
+            self._queue_source_pin(source_write, payload.key_layout, move=True)
+            return
+        source_write.evictions = {} if payload.move else None
         prepared = self._try_local_source_write(
             progress, source_write, payload.key_layout
         )
@@ -841,7 +1109,7 @@ class _RemoteFWDram:
             self._queue_source_pin(source_write, payload.key_layout)
 
     def _queue_source_pin(
-        self, op: _SourceWriteOp, key_layout: tuple[str, ...]
+        self, op: _SourceWriteOp, key_layout: tuple[str, ...], *, move: bool = False
     ) -> None:
         self._progress_outbound.append(
             _SourcePinOp(
@@ -854,8 +1122,11 @@ class _RemoteFWDram:
                 ordered_keys=op.source_keys,
                 dst_descriptors=op.dst_descriptors,
                 key_layout=key_layout,
+                g2_only=op.g2_only,
                 route=op.route,
                 nvtx_state=op.nvtx_state,
+                move=move,
+                evict_on_finish=op.evictions is not None,
             )
         )
 
@@ -868,19 +1139,17 @@ class _RemoteFWDram:
             if (
                 self._kvcr._clock() >= op.deadline
                 or status.cancel_requested
-                or not self._dangling_ops.check_source_progress()
                 or self._route_generation.get(op.route[0], 0) != op.route[1]
             ):
                 # No claims were acquired, so there is no caller-side cleanup.
                 op.state = _SourceWriteState.NOTIFY_FAILURE
                 op.source_keys = ()
                 op.dst_descriptors = ()
-                if op.nvtx_state is not None:
-                    op.nvtx_state.failure_reason = (
-                        _nvtx.Reason.DEADLINE
-                        if self._kvcr._clock() >= op.deadline
-                        else _nvtx.Reason.ROUTE_CHANGED
-                    )
+                op.failure_reason = (
+                    Reason.DEADLINE
+                    if self._kvcr._clock() >= op.deadline
+                    else Reason.ROUTE_CHANGED
+                )
                 op.progress(progress, None)
                 observed_work = True
                 continue
@@ -893,6 +1162,32 @@ class _RemoteFWDram:
                     self._queue_source_pin(op, key_layout)
         return observed_work
 
+    def _validate_destinations(
+        self, target_agent: str, dst_descriptors: Iterable[Any]
+    ) -> None:
+        regions = self._remote_agents_by_target[target_agent][2]
+        for descriptors in dst_descriptors:
+            self._kvcr._validate_descriptors(
+                descriptors, regions=regions, agent_name=target_agent
+            )
+
+    def _pinless_destinations_valid(
+        self, op_handle: int, target_agent: str, dst_descriptors: Iterable[Any]
+    ) -> bool:
+        """Validate deferred pinless destinations; a bad peer is refused."""
+        if self._framework_pinning:
+            return True
+        try:
+            self._validate_destinations(target_agent, dst_descriptors)
+        except Exception:
+            logger.warning(
+                "KVCR start_write destination validation failed for op=%d",
+                op_handle,
+                exc_info=True,
+            )
+            return False
+        return True
+
     def _try_local_source_write(
         self,
         progress: _KVCRProgress,
@@ -901,29 +1196,54 @@ class _RemoteFWDram:
     ) -> bool | None:
         """Return None to retry contention, False when caller work is needed."""
         local = self._kvcr._local_dram
+        framework_pinning = self._framework_pinning and not source_write.g2_only
         # Until prepared, the unregistered write retains the original request.
         ordered_keys = source_write.source_keys
         dst_descriptors = source_write.dst_descriptors
+        unserved: dict[str, list[int]] = {}
         if local is None:
-            if self._framework_pinning:
+            if framework_pinning:
                 return False
             selected = ()
+            unserved[Reason.NOT_RESIDENT.value] = list(range(len(ordered_keys)))
         else:
             selected = local._pools.acquire_readers(
                 ordered_keys,
                 dst_descriptors,
                 key_layout,
-                allow_missing=not self._framework_pinning,
+                allow_missing=not framework_pinning,
+                unserved=unserved,
             )
         if selected is None:
             return None
         if selected is False:
             return False
+        if source_write.evictions is not None:
+            for i, r, _ in selected:
+                if key_layout or len(dst_descriptors[i]) == len(r.key_layout):
+                    source_write.evictions.setdefault(r.key_layout, []).append(
+                        ordered_keys[i]
+                    )
+        source_write.unserved = unserved
         completed_indices = tuple(index for index, _, _ in selected)
         if len(selected) != len(ordered_keys):
             ordered_keys = tuple(ordered_keys[i] for i in completed_indices)
             dst_descriptors = tuple(dst_descriptors[i] for i in completed_indices)
             source_write.keys = frozenset(ordered_keys)
+        # Pinless start_write defers validation until readers are claimed: check
+        # the claimed subset, or the whole request when nothing was claimed so a
+        # malformed peer is refused rather than told "success".
+        invalid = not self._pinless_destinations_valid(
+            source_write.op_handle,
+            source_write.route[0],
+            dst_descriptors if selected else source_write.dst_descriptors,
+        )
+        if invalid:
+            # The claimed readers stay owned by the op; finish_source releases
+            # them as failed once the failure notification is sent.
+            source_write.keys = frozenset()
+            source_write.state = _SourceWriteState.NOTIFY_FAILURE
+            source_write.failure_reason = Reason.INVALID_RESULT
         sources = tuple(residency for _, residency, _ in selected)
         try:
             source_write.source_keys = ordered_keys
@@ -977,7 +1297,9 @@ class _RemoteFWDram:
                 value = payload.get(name)
                 if isinstance(value, str):
                     setattr(peer, name, value)
-        self._notify_start_write_failure(progress, peer, op_handle)
+        self._notify_start_write_failure(
+            progress, peer, op_handle, Reason.MALFORMED.value
+        )
         return True
 
     def _notify_start_write_failure(
@@ -985,6 +1307,7 @@ class _RemoteFWDram:
         progress: _KVCRProgress,
         payload: _PeerMessage,
         op_handle: OpHandle,
+        reason: str,
     ) -> None:
         # TODO: reuse this request's peer resolution; if it failed, refuse over
         # control instead of retrying setup.
@@ -1004,10 +1327,13 @@ class _RemoteFWDram:
                 payload.target_agent_metadata is None and not progress._stop_requested
             )
             self._refuse_start_write(
-                progress, payload, op_handle, "metadata_required" if retryable else None
+                progress,
+                payload,
+                op_handle,
+                Reason.METADATA_REQUIRED.value if retryable else None,
             )
             return
-        self._send_write_done(progress, remote_agent, op_handle, False)
+        self._send_write_done(progress, remote_agent, op_handle, False, reason=reason)
 
     def _refuse_start_write(
         self,
@@ -1154,6 +1480,9 @@ class _RemoteFWDram:
                         "success", False
                     )
                     terminal |= previous.get("terminal", False)
+                    # The first failure's reason survives a later native success.
+                    if "reason" in previous:
+                        payload.setdefault("reason", previous["reason"])
                     payload.update(terminal=terminal, cancelled=cancelled)
                     events[op_id] = payload
         except Exception:
@@ -1231,6 +1560,8 @@ class _RemoteFWDram:
         success: bool,
         *,
         terminal: bool = True,
+        reason: str | None = None,
+        unserved: Mapping[str, list[int]] | None = None,
     ) -> None:
         agent = progress.nixl_agent
         send_notif = getattr(agent, "send_notif", None)
@@ -1242,7 +1573,14 @@ class _RemoteFWDram:
             return
         try:
             result = send_notif(
-                remote_agent, _write_done_notif(op_handle, success, terminal=terminal)
+                remote_agent,
+                _write_done_notif(
+                    op_handle,
+                    success,
+                    terminal=terminal,
+                    reason=reason,
+                    unserved=unserved,
+                ),
             )
         except Exception:
             logger.warning(

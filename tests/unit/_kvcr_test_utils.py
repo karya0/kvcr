@@ -25,6 +25,8 @@ from kvcr.config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
+from kvcr.hints.hint_types import KvHintsEnvelope as _HintEnvelope
+from kvcr.hints.hint_types import _HintAction
 from kvcr.hints.results import HintResult
 from kvcr.policy import FIFOPolicy
 from kvcr.runtime import progress as kvcr_progress
@@ -45,22 +47,11 @@ _OPEN_KVCRS: list[KVCR] = []
 _HANDED_OUT: set[int] = set()
 
 
-class _HintAction(msgspec.Struct, frozen=True):
-    action_id: str
-    action_type: str
-    action_version: str
-    payload: object
-
-
-class _HintEnvelope(msgspec.Struct, frozen=True):
-    protocol_version: str
-    message_id: str
-    actions: list[_HintAction]
-
-
 def _router_hint(
     source: str | None,
     block_hashes: Collection[int] = (123,),
+    *,
+    action_type: str = "kv.fetch",
 ) -> _HintEnvelope:
     payload: dict[str, object] = {
         "block_hashes": list(block_hashes),
@@ -68,7 +59,7 @@ def _router_hint(
     if source is not None:
         payload["source_control_endpoint"] = source
     return _HintEnvelope(
-        "0.1", "test-message", [_HintAction("a1", "kv.fetch", "1.0", payload)]
+        "0.1", "test-message", [_HintAction("a1", action_type, "1.0", payload)]
     )
 
 
@@ -153,6 +144,13 @@ def _use_nixl_agent(agent):
         nixl_agent_config=lambda **kwargs: kwargs,
     ):
         yield
+
+
+def _invalidate(kvcr: KVCR, keys: Collection[BlockKey]) -> None:
+    """Exercise the internal invalidation mechanism under its owner lock."""
+    core = kvcr._core
+    with core._state_lock:
+        core._invalidation_handler.submit(keys)
 
 
 def _poll_until(
@@ -438,20 +436,42 @@ class FakeNixlAgent:
 
 
 class FakeBytesControl:
-    def __init__(self, endpoint: str = "tcp://target:1"):
+    def __init__(self, endpoint: str = "tcp://target:1", *, answers: bool = True):
         self.endpoint = endpoint
         self.sent: list[tuple[str, bytes]] = []
         self.incoming: list[bytes] = []
         self.send_result = True
+        # Peers answer a target_metadata that carries metadata, as a live source
+        # does; set False for a source that has stopped answering.
+        self.answers = answers
+        self._clock = time.monotonic
 
     def send(self, endpoint: str, message: bytes) -> bool:
         self.sent.append((endpoint, message))
+        if self.send_result and self.answers:
+            payload = msgspec.msgpack.decode(message)
+            if payload.get("type") == "target_metadata" and payload.get(
+                "target_agent_metadata"
+            ):
+                self.incoming.append(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "target_metadata_ack",
+                            "sender_control_endpoint": endpoint,
+                        }
+                    )
+                )
         return self.send_result
 
-    def recv(self) -> list[bytes]:
+    def recv(self) -> list[tuple[bytes, float]]:
         incoming = self.incoming
         self.incoming = []
-        return incoming
+        return [(message, self._clock()) for message in incoming]
+
+    def wait_for_input(self, wake_fd: int, timeout: float) -> bool:
+        # Appends to incoming signal nothing, so keep the thread polling.
+        time.sleep(min(timeout, 0.001))
+        return False
 
 
 def _mem_descriptor(
@@ -473,6 +493,17 @@ def _buffer_region(buffer, size: int, label: str = "") -> RegionDescriptor:
 
 def _decode_control_message(message: bytes) -> dict[str, Any]:
     return msgspec.msgpack.decode(message)
+
+
+def _start_write_sent(control: FakeBytesControl, index: int = 0) -> dict[str, Any]:
+    """Wait for a start_write, which a pull sends once its source has answered."""
+
+    def start_writes() -> list[dict[str, Any]]:
+        messages = (_decode_control_message(raw) for _, raw in control.sent)
+        return [message for message in messages if message["type"] == "start_write"]
+
+    _wait_until(lambda: len(start_writes()) > index)
+    return start_writes()[index]
 
 
 def _decode_notif(notif: bytes) -> dict[str, Any]:
@@ -500,11 +531,21 @@ def _write_done_notification(
 
 
 def _op_entries(
-    entries: Mapping[BlockKey, bool],
+    entries: Mapping[BlockKey, bool | OpEntryStatus | tuple[OpEntryStatus, str]],
 ) -> dict[BlockKey, OpEntryResult]:
+    """True and False are SUCCESS and FAILED; pass a status, or (status, reason)."""
     return {
-        key: OpEntryResult(OpEntryStatus.SUCCESS if success else OpEntryStatus.FAILED)
-        for key, success in entries.items()
+        key: OpEntryResult(
+            OpEntryStatus.SUCCESS
+            if outcome is True
+            else OpEntryStatus.FAILED
+            if outcome is False
+            else outcome[0]
+            if isinstance(outcome, tuple)
+            else outcome,
+            reason=outcome[1] if isinstance(outcome, tuple) else None,
+        )
+        for key, outcome in entries.items()
     }
 
 
@@ -540,7 +581,7 @@ def _start_write_message(
 def _new_kvcr(
     agent: FakeNixlAgent,
     pinning: FakePrimaryPinning,
-    control: FakeBytesControl,
+    control: FakeBytesControl | None,
     config: KVCRConfig | None = None,
     name: str = "target",
     key_adapter: object | None = None,
@@ -593,6 +634,8 @@ def _new_kvcr(
                 remote_fw_dram=remote_options or RemoteFWDramOptions(),
             ),
         )
+    if control is not None:
+        control._clock = lambda: kvcr._core._clock()
     _OPEN_KVCRS.append(kvcr)
     return kvcr
 

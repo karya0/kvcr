@@ -104,13 +104,28 @@ class TelemetryStats(Protocol):
 
 
 class FrameworkControl(Protocol):
+    endpoint: str | None
+
     def send(self, endpoint: str, message: bytes) -> bool: ...
 
-    def recv(self) -> list[bytes]: ...
+    def recv(self) -> list[tuple[bytes, float]]:
+        """Return messages with their local time.monotonic() receipt timestamps."""
+        ...
+
+    def wait_for_input(self, wake_fd: int, timeout: float) -> bool:
+        """Wait up to ``timeout`` for input or ``wake_fd``; True if either is ready."""
+        ...
 
 
 class KeyAdapter(Protocol):
-    """Convert between KVCR BlockKey and external key representations."""
+    """Convert between KVCR storage keys and external key representations.
+
+    ``BlockKey`` is the key KVCR uses for storage. A framework key is the key
+    the framework uses to identify its stored blocks. Here, a router key means
+    the external block hash published to the router (e.g. in Dynamo router, this
+    is currently an unsigned 64-bit integer). Router's internal keys can be
+    separate from this published hash.
+    """
 
     def encode_to_framework(self, key: BlockKey) -> object: ...
 

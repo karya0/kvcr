@@ -25,6 +25,7 @@ from .runtime.core import (  # noqa: F401 - public re-exports
     STATE_METRIC,
     TRANSFER_BLOCKS_METRIC,
     TRANSFER_BYTES_METRIC,
+    UNSERVED_BLOCKS_METRIC,
     _KVCRCore,
 )
 from .runtime.logging_env import apply_env_log_level

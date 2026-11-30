@@ -2,8 +2,8 @@
 
 This guide builds and runs a container containing KV Cache Runner (KVCR), Dynamo, vLLM, and NIXL. It is for users who want to try the integrated stack without editing source code in any of those projects.
 
-> [!IMPORTANT]
-> This is a public preview using vLLM's supported KVCR secondary-tier adapter. The container recipe pins the exact adapter, vLLM base image, and landed Dynamo revision validated together for this guide.
+> [!NOTE]
+> This guide uses the KVCR secondary-tier adapter included in vLLM 0.34.0. The container recipe pins the vLLM image and Dynamo nightly used for this guide.
 
 For source builds, editable installs, API development, or test workflows, use the [developer guide](dev-guide.md).
 
@@ -14,10 +14,10 @@ For a proposed Kubernetes deployment with an optional KVCR guard service sidecar
 ## Prerequisites
 
 - A Linux x86-64 host with at least two supported NVIDIA GPUs;
-- NVIDIA driver 580.126.20 or newer for the pinned CUDA 13.0.2 runtime;
+- NVIDIA driver 580.126.20 or newer for the CUDA 13 runtime;
 - Docker Engine with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html);
 - Git, curl, and Python 3 for the build and verification commands;
-- network access to GitHub, PyPI, Docker Hub, crates.io, Debian package mirrors, and the model source; and
+- network access to PyPI, NVIDIA's Python package index, Docker Hub, Debian package mirrors, and the model source; and
 - enough free disk space for the multi-gigabyte Dynamo/vLLM image and its build layers.
 
 The example below runs two data-parallel ranks on one host, so it requires two visible GPUs. It uses loopback addresses, a 2 GB host tier per rank, and an 8 GB shared-memory allocation for both ranks' host allocations plus vLLM IPC. Adjust the model, memory, and network addresses for the target system.
@@ -28,21 +28,16 @@ Run the commands below from the KVCR repository root.
 
 ## 1. Build the integration image
 
-The repository includes [Dockerfile.quick-start-vllm](../Dockerfile.quick-start-vllm). The build fetches pinned adapter source and applies it to the base image. Pass the public repository and exact revision explicitly:
+The repository includes [Dockerfile.quick-start-vllm](../Dockerfile.quick-start-vllm). The build uses the KVCR adapter and NIXL already included in the vLLM image.
 
 ```bash
-export KVCR_VLLM_REPO=https://github.com/vllm-project/vllm.git
-export KVCR_VLLM_REF=a5db4c9ff58a0ec4dc20594ba5cea9f776dcd693
-
 DOCKER_BUILDKIT=1 docker build \
-  --build-arg KVCR_VLLM_REPO="$KVCR_VLLM_REPO" \
-  --build-arg KVCR_VLLM_REF="$KVCR_VLLM_REF" \
   --file Dockerfile.quick-start-vllm \
   --tag kvcr-quick-start:local \
   .
 ```
 
-No private-repository credentials are required. The first build uses pinned, tested vLLM and Dynamo revisions and may take several minutes. Continue only if its final compatibility checks pass.
+No private-repository credentials are required. The first build may take several minutes. Continue only if its final compatibility checks pass.
 
 ---
 
@@ -231,7 +226,7 @@ destination rank 1:
   vllm:kv_offload_tiering_read_bytes:('1:kvcr',)=300941312
 ```
 
-The exact counts may differ, but the source and destination block counts must match, as must the source-write and destination-read byte counts. There must be no positive `remote_deliver` `partial` or `failed` count. These values reset after each reporting interval, so inspect the interval or intervals covering the retrieval instead of subtracting two log lines.
+The exact counts may differ, but the source and destination block counts must match, as must the source-write and destination-read byte counts. There must be no positive `remote_deliver` count other than `success`. The other result labels name the outcome from this worker's point of view: `partial` (some blocks served), `miss` (the blocks were not held), `unavailable` (no route, or the source gave no reason), `timeout`, `aborted` (cancelled, shut down, or the peer restarted) and `failed` (an unexpected error on either worker, such as a framework pin error on the source; the `kvcr_unserved_blocks` reason label says which). These values reset after each reporting interval, so inspect the interval or intervals covering the retrieval instead of subtracting two log lines.
 
 Because this peer-only configuration has no KVCR-owned local tier, the same log can contain `kv_offload_tiering_cascade_job_failures` for the unused local deposit path. That counter is separate from peer delivery and does not invalidate the matching successful transfer above.
 
@@ -241,8 +236,8 @@ The explicit rank selection is only for this deterministic mechanism test. In a 
 
 ## Troubleshooting
 
-- **Build failure:** Check access to the public sources and package indexes, and inspect the final compatibility-check output. Keep the base image, `DYNAMO_REF`, and `KVCR_VLLM_REF` together.
-- **Tier initialization failure:** Check that the `kvcr` tier is registered, NIXL matches the KVCR pin, and shared memory covers both host allocations and vLLM IPC.
+- **Build failure:** Check access to the public package indexes and inspect the final compatibility-check output. Keep the vLLM image and Dynamo version together.
+- **Tier initialization failure:** Check that the `kvcr` tier is registered, NIXL satisfies KVCR's supported range, and shared memory covers both host allocations and vLLM IPC. The pinned vLLM image supplies NIXL 1.5.2.
 - **No router hint or cache hit:** Use `--router-mode kv`, enable self-describing KV events, and confirm the worker advertises `router_hint` and its control endpoints. Use a fresh prefix longer than one block.
 - **Peer connection or transfer failure:** Ensure control and event ports are unique, with one control port per DP rank, and `control_advertise_host` is reachable by peers. Check terminal transfer status and destination data; a control acknowledgement alone does not prove delivery.
 
