@@ -5,13 +5,14 @@
 CPU-only stand-in for a worker, to exercise the node service socket.
 ``--mode write`` fills every granted region, ``verify`` checks the same
 pattern, ``grow-shrink`` writes, grows, checks the original regions are intact,
-writes the new region, then shrinks it away. ``hold`` makes a keyed claim (pool
-headers, ``--key-size-bytes``, 36 by default) and exits writing nothing, without
-release even on an error: its death makes the Guard promote and serve the pool
-on the control endpoint. One JSON line per step on stdout.
+writes the new region, then shrinks it away. ``hold`` (total = minimum =
+maximum bytes) makes a keyed claim (pool headers, ``--key-size-bytes``, 36 by
+default) and exits writing nothing. It never sends a release, not even on an
+error or SIGTERM during claim setup: its death makes the Guard promote and
+serve the pool on the control endpoint. One JSON line per step on stdout.
 Exit 0 on success, 2 on a service error, 3 on a pattern mismatch. The claim is
-not released unless ``--release`` is given: the slot is vacated when this
-process dies, and its pool outlives it.
+not released unless ``--release`` is given: when this process dies the slot is
+no longer held, and its pool outlives it.
 
 Run as ``python -m kvcr.service.claimant --socket <path> --tenant T --lineage L``.
 """
@@ -130,6 +131,8 @@ def run(args: argparse.Namespace) -> None:
             key_size_bytes=args.key_size_bytes,
         ),
         receive_timeout_s=_receive_timeout_s(args),
+        # Hold: a release at any point of claim setup would idle a first claim.
+        release_unactivated=args.mode != "hold",
     )
     if args.mode == "hold":
         try:
@@ -243,12 +246,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.socket:
         parser.error("--socket or KVCR_SERVICE_SOCKET is required")
+    if args.mode in ("write", "grow-shrink") and args.key_size_bytes is not None:
+        # _write overwrites offset 0, where the keyed pool header lives.
+        parser.error("--key-size-bytes is only for --mode hold or verify")
     if args.mode == "hold":
         if args.release:
             parser.error("--mode hold never releases")
+        if not args.total_bytes == args.minimum_bytes == args.maximum_bytes:
+            parser.error("--mode hold needs equal total, minimum and maximum bytes")
         if args.key_size_bytes is None:
             args.key_size_bytes = _HOLD_KEY_SIZE
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # release before dying
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # not hold: release
     try:
         run(args)
     except _Failure as failure:

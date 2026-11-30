@@ -7,6 +7,7 @@ import json
 import logging
 import mmap
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -43,7 +44,7 @@ from kvcr.runtime.control_channels import (
     KVCRMsgFramingError,
     KVCRServiceError,
 )
-from kvcr.service import claimant, g2_index
+from kvcr.service import claimant, g2_index, protocol
 from kvcr.service import guard as guard_module
 from kvcr.service.guard import _Phase
 from kvcr.service.node_service import SlotTable
@@ -54,6 +55,7 @@ from kvcr.service.protocol import (
     _ClaimV2,
     _Error,
     _ErrorV2,
+    _Release,
     _service_error,
 )
 from kvcr.service.recovery_journal import claim_guarded_pool
@@ -505,3 +507,87 @@ def test_guard_promotes_cold_and_serves_once_the_hold_claimant_exits(
         assert len(promoted) == 1
         assert " recovered_blocks=0 " in promoted[0]
         assert f" control={host}:{port} " in promoted[0]
+
+
+def _spy_releases(monkeypatch):
+    sent = []
+    send = FramedConnection.send
+
+    def spy(self, message, *args, **kwargs):
+        if isinstance(message, _Release):
+            sent.append(message)
+        return send(self, message, *args, **kwargs)
+
+    monkeypatch.setattr(FramedConnection, "send", spy)
+    return sent
+
+
+def test_a_failure_inside_hold_claim_setup_sends_no_release(
+    tmp_path,
+    pools,  # noqa: F811
+    capsys,
+    monkeypatch,
+):
+    server, table = _serve(tmp_path)
+    with server as harness:
+        _attach(harness, table)
+        guard = harness.server._server.registry._guards[0]
+        sent = _spy_releases(monkeypatch)
+
+        def refuse(*args, **kwargs):  # e.g. a partial grant, after the grant
+            raise KVCRServiceReasonError("injected", protocol.DATA_POOL_LAYOUT)
+
+        monkeypatch.setattr(protocol, "_map_data_pool", refuse)
+        code, steps = _run(harness, capsys, *_HOLD, pages=_HOLD_PAGES)
+        assert code == 2 and steps["error"]["reason"] == protocol.DATA_POOL_LAYOUT
+        assert sent == []
+        assert table.get("t/l/0").held and guard._phase is _Phase.PRIMARY
+
+
+def test_sigterm_during_hold_claim_setup_sends_no_release(
+    tmp_path,
+    pools,  # noqa: F811
+    capsys,
+    monkeypatch,
+):
+    server, table = _serve(tmp_path)
+    with server as harness:
+        _attach(harness, table)
+        guard = harness.server._server.registry._guards[0]
+        sent = _spy_releases(monkeypatch)
+
+        def term(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)  # the handler main installs
+            time.sleep(5)
+
+        monkeypatch.setattr(protocol, "_map_data_pool", term)
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            with pytest.raises(SystemExit) as exited:
+                _run(harness, capsys, *_HOLD, pages=_HOLD_PAGES)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        assert exited.value.code == 143
+        assert sent == []
+        assert table.get("t/l/0").held and guard._phase is _Phase.PRIMARY
+
+
+@pytest.mark.parametrize("pages", [(5, 4, 5), (5, 5, 6), (5, 5, 16)])
+def test_hold_refuses_unequal_sizes_before_connecting(pages, capsys):
+    harness = Mock()
+    harness.server.socket_path = "/nonexistent"  # a connect would exit 2 as transport
+    with pytest.raises(SystemExit) as exited:
+        _run(harness, capsys, *_HOLD, pages=pages)
+    assert exited.value.code == 2
+    assert "equal total, minimum and maximum" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["write", "grow-shrink"])
+def test_key_size_bytes_is_refused_outside_hold(mode, capsys):
+    with pytest.raises(SystemExit) as exited:
+        claimant.main(
+            ["--socket", "/nonexistent", "--tenant", "t", "--lineage", "l",
+             "--mode", mode, "--key-size-bytes", "36"]
+        )  # fmt: skip
+    assert exited.value.code == 2
+    assert "--key-size-bytes is only for --mode hold or verify" in capsys.readouterr().err

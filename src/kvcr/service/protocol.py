@@ -791,12 +791,15 @@ class KVCRClient:
         *,
         gaas: GaaSSettings | None = None,
         receive_timeout_s: float | None = None,
+        release_unactivated: bool = True,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group.
 
         With ``gaas`` carrying tenant and lineage this sends the v2 claim and the
         returned hold also names the slot and its regions; otherwise the v1 claim
-        goes out unchanged. ``receive_timeout_s`` overrides the v2 grant wait.
+        goes out unchanged. ``receive_timeout_s`` overrides the v2 grant wait. A
+        failed claim sends the unactivated release unless ``release_unactivated``
+        is false (a caller whose death, not a release, must hand the slot on).
         """
         g3_config = g3 and {
             "paths": [str(path.expanduser().resolve()) for path in g3.paths],
@@ -945,7 +948,7 @@ class KVCRClient:
                 except BaseException:
                     # Even an interrupt mid-close must gate the release.
                     local_access_stopped = False
-            if local_access_stopped:
+            if local_access_stopped and release_unactivated:
                 # Sent even without a grant seen: the service may hold a lease
                 # this claimant never learned it won; only this message or death
                 # -- never bare EOF -- rolls it back. Must not mask the claim error.
