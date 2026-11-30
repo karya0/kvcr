@@ -76,7 +76,9 @@ IMAGE = (
 RECLAIM_WINDOW_S = 60.0  # retry SLOT_HELD this long (lease TTL is 10 s)
 MOVE_ACTION = "dgp-move"
 
-PROMOTED = re.compile(r"KVCR_EVENT guard_promoted .*recovered_blocks=(\d+) .*control=(\S+)")
+PROMOTED = re.compile(
+    r"KVCR_EVENT guard_promoted .*recovered_blocks=(\d+) .*control=(\S+)"
+)
 HINT_RESULT = re.compile(
     r"KV hint result; action_id=(\S+) action_type=(\S+) status=(\S+) reason=(\S+) "
     r"failures=(.*)$"
@@ -366,9 +368,7 @@ def _source(port: int, count: int, work: Path) -> int:
         staging,
         count,
         key_adapter=_KeyAdapter(count),
-        local_dram=LocalDramOptions(
-            [("", ctypes.addressof(local), len(local))], "UCX"
-        ),
+        local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))], "UCX"),
     )
     refs = _refs(name, count)
     keys = list(refs)
@@ -678,7 +678,9 @@ def _row(step: str, passed: bool, observed, evidence) -> dict:
         "pass_check": check,
         "pass": bool(passed),
         "observed": observed,
-        "evidence": [str(p) for p in evidence] if isinstance(evidence, list) else str(evidence),
+        "evidence": [str(p) for p in evidence]
+        if isinstance(evidence, list)
+        else str(evidence),
     }
 
 
@@ -732,7 +734,11 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
     rows["1"] = _row(
         "1",
         first["step"] == "granted" and bool(guard) and recovered == 0,
-        {"claim": first, "guard_promoted": line, "recovered_blocks": recovered if guard else None},
+        {
+            "claim": first,
+            "guard_promoted": line,
+            "recovered_blocks": recovered if guard else None,
+        },
         [service_log, run.logdir / "claim-1.log"],
     )
     if not guard:
@@ -743,7 +749,10 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
     source_port = _free_port()
     source, source_log = run.peer("source", str(source_port), str(n), str(work))
     deposited = _wait(
-        "source deposit", lambda: _tagged(source_log, "DEPOSITED"), run.timeout_s, source
+        "source deposit",
+        lambda: _tagged(source_log, "DEPOSITED"),
+        run.timeout_s,
+        source,
     )
     run.say(
         f"[2] source deposit: completed {deposited['completed']}, success "
@@ -772,12 +781,14 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
     try:
         outcome = _wait(
             "the Guard's kv.move result",
-            lambda: _hint_results(service_log, MOVE_ACTION)
-            or [
-                r
-                for r in _hint_results(source_log, MOVE_ACTION)
-                if r["status"] not in ("accepted", "completed")
-            ],
+            lambda: (
+                _hint_results(service_log, MOVE_ACTION)
+                or [
+                    r
+                    for r in _hint_results(source_log, MOVE_ACTION)
+                    if r["status"] not in ("accepted", "completed")
+                ]
+            ),
             run.timeout_s,
             source,
         )[0]
@@ -822,10 +833,18 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
     consumer, consumer_log = run.peer(
         "consumer-1", "dgp-consumer-1", str(_free_port()), str(n), str(work), "1"
     )
-    _wait("consumer-1 ready", lambda: _tagged(consumer_log, "READY"), run.timeout_s, consumer)
+    _wait(
+        "consumer-1 ready",
+        lambda: _tagged(consumer_log, "READY"),
+        run.timeout_s,
+        consumer,
+    )
     (work / "fetch-1").write_text(guard)
     fetched = _wait(
-        "consumer-1 result", lambda: _tagged(consumer_log, "RESULT"), run.timeout_s, consumer
+        "consumer-1 result",
+        lambda: _tagged(consumer_log, "RESULT"),
+        run.timeout_s,
+        consumer,
     )
     equal = [a == b for a, b in zip(fetched["sha256"], expected, strict=True)]
     run.say(
@@ -849,7 +868,12 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
     consumer2, consumer2_log = run.peer(
         "consumer-2", "dgp-consumer-2", str(_free_port()), str(n), str(work), "2"
     )
-    _wait("consumer-2 ready", lambda: _tagged(consumer2_log, "READY"), run.timeout_s, consumer2)
+    _wait(
+        "consumer-2 ready",
+        lambda: _tagged(consumer2_log, "READY"),
+        run.timeout_s,
+        consumer2,
+    )
     holders = run.holders()
     run.say(f"[5] before kill: holder pids {holders}")
     killed = run.mark("kill")
