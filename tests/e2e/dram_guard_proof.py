@@ -7,6 +7,10 @@ Linux only, no GPU, no cluster, real NIXL. From the repo root:
     PYTHONPATH=src python tests/e2e/dram_guard_proof.py \\
         --workdir /dev/shm/<new> --logdir <new>
 
+Each NIXL UCX agent takes about 21 MB of /dev/shm, and up to four are live at once
+(Guard, source, a consumer, the next consumer). Docker's default 64 MB /dev/shm
+fits two: the third segfaults in nixl create_backend. Run docker with --shm-size=1g.
+
 Structure, helpers and the stood-in pod API are copied from tests/e2e/restart_proof.py
 (wip/guard-no-budget-proof-b); the supervisor argv follows this base's
 tests/unit/test_gaas_s4_claim_e2e.py (--guard-count, --pool-sizes-gb, --slot-cap-bytes).
