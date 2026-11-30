@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Synthetic v2 claimant against an in-process service (Linux only)."""
 
+import ctypes
 import json
 import logging
 import mmap
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -13,6 +16,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from _kvcr_test_utils import FakeNixlAgent, _use_nixl_agent, _wait_until
 
 if sys.platform != "linux":
     pytest.skip("memfd and MAP_FIXED regions are Linux-only", allow_module_level=True)
@@ -26,6 +30,7 @@ from test_kvcr_service import (  # noqa: F401 - _channels_are_taken is an autous
 from test_node_service import _SPECS, make_broker
 from test_node_service_v2 import HEADROOM, pools  # noqa: F401 - fixture
 
+import kvcr
 from kvcr.config import (
     GaaSSettings,
     KVCRBackendConfigs,
@@ -38,9 +43,12 @@ from kvcr.runtime.control_channels import (
     KVCRMsgFramingError,
     KVCRServiceError,
 )
-from kvcr.service import claimant
+from kvcr.service import claimant, g2_index
+from kvcr.service import guard as guard_module
+from kvcr.service.guard import _Phase
 from kvcr.service.node_service import SlotTable
 from kvcr.service.protocol import (
+    KVCRPoolHold,
     KVCRServiceReasonError,
     _Claim,
     _ClaimV2,
@@ -385,3 +393,115 @@ def test_silent_peer_costs_one_receive_timeout_not_two(tmp_path, capsys):
     steps = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert code == 2 and steps[-1]["reason"] == "timeout"
     assert 1 <= elapsed < 1.8
+
+
+# Hold: one header page and four PAGE blocks per pool, granted whole.
+_HOLD = ("--mode", "hold", "--tier-config", f"pool0:{PAGE}")
+_HOLD_PAGES = (5, 5, 5)
+SRC = str(Path(kvcr.__file__).resolve().parent.parent)
+
+
+def _slot_bytes(table):
+    slot_pool = table.get("t/l/0").pool
+    (region,) = slot_pool.regions
+    return ctypes.string_at(slot_pool.address(region), region.size)
+
+
+def test_hold_makes_a_keyed_claim_and_writes_nothing(tmp_path, pools, capsys):  # noqa: F811
+    server, table = _serve(tmp_path)
+    with server as harness:
+        _attach(harness, table)
+        guard = harness.server._server.registry._guards[0]
+        code, steps = _run(harness, capsys, *_HOLD, pages=_HOLD_PAGES)
+        assert code == 0 and list(steps) == ["granted"]
+        assert steps["granted"]["bytes"] == 5 * PAGE
+        # Exited without release: this process lives, so the lease still holds.
+        assert table.get("t/l/0").held and guard._phase is _Phase.PRIMARY
+        assert guard._data_pool[6] == 36  # the claim's key size
+        data = _slot_bytes(table)
+        # Only the header prefix the Guard wrote at claim (key size 36, four
+        # blocks); offset 0 and every byte after it are not the claimant's.
+        prefix = g2_index._PREFIX.pack(g2_index._MAGIC, g2_index._VERSION, 36, PAGE, 4)
+        assert data[: len(prefix)] == prefix
+        assert not any(data[len(prefix) :])
+
+
+def test_an_error_in_hold_mode_does_not_release(
+    tmp_path,
+    pools,  # noqa: F811
+    capsys,
+    monkeypatch,
+):
+    server, table = _serve(tmp_path)
+    with server as harness:
+        _attach(harness, table)
+        guard = harness.server._server.registry._guards[0]
+        step, release = claimant._step, KVCRPoolHold.release
+        released = []
+
+        def fail_at_grant(name, **fields):
+            if name == "granted":
+                raise OSError(5, "injected stdout failure")
+            step(name, **fields)
+
+        def spy(self, **kwargs):
+            released.append(kwargs)
+            release(self, **kwargs)
+
+        monkeypatch.setattr(claimant, "_step", fail_at_grant)
+        monkeypatch.setattr(KVCRPoolHold, "release", spy)
+        code, steps = _run(harness, capsys, *_HOLD, pages=_HOLD_PAGES)
+        assert code == 2 and steps["error"]["reason"] == "transport"
+        # No release, unactivated or not: the first claim is not idled.
+        assert released == []
+        assert table.get("t/l/0").held and guard._phase is _Phase.PRIMARY
+
+
+def test_guard_promotes_cold_and_serves_once_the_hold_claimant_exits(
+    tmp_path,
+    pools,  # noqa: F811
+    caplog,
+):
+    server, table = _serve(tmp_path)
+    host, port = _control_bind(0)
+    with _use_nixl_agent(FakeNixlAgent()), server as harness:
+        # Not _attach: the Guard prepares a real core over the fake NIXL agent.
+        harness.server._server.slots = table
+        guard = harness.server._server.registry._guards[0]
+        total = str(_HOLD_PAGES[0] * PAGE)
+        argv = [
+            sys.executable, "-m", "kvcr.service.claimant",
+            "--socket", str(harness.server.socket_path),
+            "--tenant", "t", "--lineage", "l",
+            "--compatibility-digest", _TEST_DIGEST,
+            "--control-host", host, "--control-port", str(port),
+            "--total-bytes", total, "--minimum-bytes", total,
+            "--maximum-bytes", total,
+            "--receive-timeout-s", "10",
+            *_HOLD,
+        ]  # fmt: skip
+        with caplog.at_level(logging.INFO, logger=guard_module.logger.name):
+            done = subprocess.run(
+                argv,
+                env=dict(os.environ, PYTHONPATH=SRC),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert done.returncode == 0, done.stdout + done.stderr
+            # Its death, seen on the pidfd, is the promotion.
+            _wait_until(
+                lambda: guard._phase is _Phase.STANDBY or guard._failure is not None,
+                timeout=10,
+            )
+        steps = [json.loads(line)["step"] for line in done.stdout.splitlines()]
+        assert steps == ["granted"]
+        assert guard._failure is None and guard._serving
+        assert guard._pool_lease.listener.getsockname() == (host, port)
+        assert not table.get("t/l/0").held
+        promoted = [
+            m for m in caplog.messages if m.startswith("KVCR_EVENT guard_promoted ")
+        ]
+        assert len(promoted) == 1
+        assert " recovered_blocks=0 " in promoted[0]
+        assert f" control={host}:{port} " in promoted[0]

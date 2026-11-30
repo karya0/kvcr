@@ -5,7 +5,10 @@
 CPU-only stand-in for a worker, to exercise the node service socket.
 ``--mode write`` fills every granted region, ``verify`` checks the same
 pattern, ``grow-shrink`` writes, grows, checks the original regions are intact,
-writes the new region, then shrinks it away. One JSON line per step on stdout.
+writes the new region, then shrinks it away. ``hold`` makes a keyed claim (pool
+headers, ``--key-size-bytes``, 36 by default) and exits writing nothing, without
+release even on an error: its death makes the Guard promote and serve the pool
+on the control endpoint. One JSON line per step on stdout.
 Exit 0 on success, 2 on a service error, 3 on a pattern mismatch. The claim is
 not released unless ``--release`` is given: the slot is vacated when this
 process dies, and its pool outlives it.
@@ -47,6 +50,7 @@ _MAGIC = 0x4B5643525632  # "KVCRV2"
 _GIB = 1 << 30
 _SEED = 0x9E3779B97F4A7C15
 _MASK = (1 << 64) - 1
+_HOLD_KEY_SIZE = 36  # BlockKey bytes with a 32 B sha256 block hash
 
 
 class _Failure(Exception):
@@ -123,19 +127,20 @@ def run(args: argparse.Namespace) -> None:
             total_bytes=args.total_bytes,
             minimum_bytes=args.minimum_bytes,
             maximum_bytes=args.maximum_bytes,
+            key_size_bytes=args.key_size_bytes,
         ),
         receive_timeout_s=_receive_timeout_s(args),
     )
+    if args.mode == "hold":
+        try:
+            _granted(hold)
+        finally:
+            # Never a release: an unactivated one would idle a first claim.
+            hold.close_local()
+        return
     views: dict = {}
     try:
-        _step(
-            "granted",
-            slot_name=hold.slot_name,
-            regions=len(hold.regions),
-            bytes=sum(r.size for r in hold.regions),
-            layout_generation=hold.layout_generation,
-            claim_generation=hold.claim_generation,
-        )
+        _granted(hold)
         for r in hold.regions:
             views[r.index] = (_map(hold.region_fds, r), r)
         _mode(args, client, hold, views)
@@ -155,6 +160,17 @@ def run(args: argparse.Namespace) -> None:
         raise
     finally:
         hold.close_local()  # a no-op once released
+
+
+def _granted(hold: KVCRPoolHold) -> None:
+    _step(
+        "granted",
+        slot_name=hold.slot_name,
+        regions=len(hold.regions),
+        bytes=sum(r.size for r in hold.regions),
+        layout_generation=hold.layout_generation,
+        claim_generation=hold.claim_generation,
+    )
 
 
 def _mode(
@@ -220,12 +236,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--control-port", type=int, default=5555)
     parser.add_argument("--receive-timeout-s", type=float, default=None)
     parser.add_argument(
-        "--mode", choices=("write", "verify", "grow-shrink"), default="write"
+        "--mode", choices=("write", "verify", "grow-shrink", "hold"), default="write"
     )
+    parser.add_argument("--key-size-bytes", type=int, default=None)
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args(argv)
     if not args.socket:
         parser.error("--socket or KVCR_SERVICE_SOCKET is required")
+    if args.mode == "hold":
+        if args.release:
+            parser.error("--mode hold never releases")
+        if args.key_size_bytes is None:
+            args.key_size_bytes = _HOLD_KEY_SIZE
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # release before dying
     try:
         run(args)
