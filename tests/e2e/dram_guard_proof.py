@@ -704,6 +704,14 @@ def _blocks(path: Path, pattern: re.Pattern) -> tuple[int, int]:
     return len(hits), sum(hits)
 
 
+def _served(path: Path, consumer: str) -> int:
+    """Blocks the Guard's log shows it writing to ``consumer`` as a pull source."""
+    pattern = re.compile(
+        rf"KVCR_EVENT source_transfer_requested .*target={consumer} blocks=(\d+)"
+    )
+    return _blocks(path, pattern)[1]
+
+
 def _proof(run: _Run, rows: dict, out: dict) -> None:
     n, work = run.n, run.work
     expected = [_sha(_pattern(i)) for i in range(n)]
@@ -831,6 +839,7 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
             "success": fetched["success"],
             "sha256_equal": sum(equal),
             "statuses": sorted(set(map(str, fetched["statuses"]))),
+            "guard_log_served_blocks": _served(service_log, "dgp-consumer-1"),
             "after_step3_pass": rows["3"]["pass"],
         },
         [consumer_log, service_log],
@@ -924,6 +933,7 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
             "recovered_blocks": recovered2,
             "consumer_success": fetched2["success"] if fetched2 else None,
             "consumer_sha256_equal": sum(equal2) if fetched2 else None,
+            "guard_log_served_blocks": _served(service2_log, "dgp-consumer-2"),
             "consumer_statuses": sorted(set(map(str, fetched2["statuses"])))
             if fetched2
             else None,
