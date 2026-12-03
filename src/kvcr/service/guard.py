@@ -85,6 +85,8 @@ class _JsonlInventorySink:
         self._stop = threading.Event()
         self._last_log = float("-inf")
         self.dropped = 0
+        self._reported_dropped = 0
+        self.lost_at_close = 0
         self.failed = 0
         self._thread = threading.Thread(
             target=self._run, name=f"kvcr-inventory-sink-{guard_index}", daemon=True
@@ -92,13 +94,11 @@ class _JsonlInventorySink:
         self._thread.start()
 
     def __call__(self, event: InventoryEvent) -> None:
+        # Owner thread, under the core lock: no logging, no blocking.
         try:
             self._queue.put_nowait(event)
         except queue.Full:
             self.dropped += 1
-            self._log(
-                "KVCR Guard inventory sink queue full; dropped %d events", self.dropped
-            )
 
     def close(self) -> None:
         """Stop the writer after it drains what is queued; never waits on a
@@ -106,12 +106,27 @@ class _JsonlInventorySink:
         """
         self._stop.set()
         self._thread.join(timeout=1.0)
+        if self._thread.is_alive() or not self._queue.empty():
+            self.lost_at_close = self._queue.qsize()
+            logger.warning(
+                "KVCR Guard inventory sink closed with %d events unwritten",
+                self.lost_at_close,
+            )
 
     def _log(self, message: str, *args: object) -> None:
+        # Writer thread only: _last_log needs no lock.
         now = time.monotonic()
         if now - self._last_log >= _SINK_LOG_INTERVAL_SECONDS:
             self._last_log = now
             logger.warning(message, *args)
+
+    def _report_drops(self) -> None:
+        dropped = self.dropped
+        if dropped > self._reported_dropped:
+            self._reported_dropped = dropped
+            self._log(
+                "KVCR Guard inventory sink queue full; dropped %d events", dropped
+            )
 
     def _run(self) -> None:
         file = None
@@ -126,9 +141,11 @@ class _JsonlInventorySink:
                 try:
                     event = self._queue.get(timeout=0.1)
                 except queue.Empty:
+                    self._report_drops()
                     if self._stop.is_set():
                         return
                     continue
+                self._report_drops()
                 if file is None:
                     self.failed += 1
                     continue
