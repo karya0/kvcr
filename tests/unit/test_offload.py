@@ -1040,6 +1040,52 @@ def test_evict_on_fetch_on_an_offloading_source_evicts(pairs, monkeypatch):
     assert [item.keys for item in seen] == [(key,)]
 
 
+def _consented_wire_invalidates(pair, monkeypatch, count, now):
+    """Router kv.move of key 1 at time 0 (consent), then ``count`` id-less
+    wire invalidates of it at ``now``. Returns the key tuples the source
+    handed to its invalidation handler, one per invalidate."""
+    source, key = pair.source, _key(1)
+    source.store([1])
+    _RemoteDramTarget(source.kvcr._core, GUARD)
+    held = _hold_moves(monkeypatch, source)
+    _router_move(source, pair.target.control.endpoint)
+    _wait_until(lambda: held)
+    layout = msgspec.msgpack.decode(held[0], type=_KeysToFetch).groups[0].key_layout
+    handler = source.kvcr._core._invalidation_handler
+    submit, submitted = handler.submit, []
+
+    def spy(keys, **kwargs):
+        submitted.append(tuple(keys))
+        return submit(keys, **kwargs)
+
+    monkeypatch.setattr(handler, "submit", spy)
+    seen = _spy_main(monkeypatch, source, _Invalidate)
+    source.now = now
+    for n in range(1, count + 1):
+        raw = msgspec.msgpack.encode(_Invalidate(keys=(key,), key_layout=layout))
+        source.control.incoming.append(raw)
+        pair.until(lambda: len(seen) == n and pair.idle())
+    return submitted
+
+
+# P3: router consent lapses with the operation timeout (consent at 0; now 100
+# is far past it): an id-less wire invalidate of the key then drops nothing.
+def test_expired_consent_admits_no_id_less_invalidate(pairs, monkeypatch):
+    pair = pairs(watermark=0)
+    submitted = _consented_wire_invalidates(pair, monkeypatch, 1, 100.0)
+    assert submitted == [()]
+    assert pair.source.removed() == set()
+    assert pair.source.kvcr.query([_key(1)]) == [_HIT]
+
+
+# P3: consent is single-use (popped on admit): the first id-less invalidate
+# inside the window drops the key, an identical replay of it drops nothing.
+def test_consumed_consent_admits_no_replayed_invalidate(pairs, monkeypatch):
+    pair = pairs(watermark=0)
+    submitted = _consented_wire_invalidates(pair, monkeypatch, 2, 0.5)
+    assert submitted == [(_key(1),), ()]
+
+
 # F2: an invalidate settles only keys of the batch whose id it echoes.
 def test_invalidate_settles_only_its_own_batch():
     worker = _Worker(slots=8, watermark=0)
