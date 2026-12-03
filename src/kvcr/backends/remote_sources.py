@@ -43,6 +43,7 @@ class _SourcePinOp(_Op):
     # Keys this move marked pending; reopened if they are not written.
     moving: tuple[BlockKey, ...] = ()
     evict_on_finish: bool = False
+    target_endpoint: str | None = None
     # Keys admission turned away (another move owns them, or they are busy).
     excluded: set[BlockKey] = field(default_factory=set)
     framework_pins: set[PinHandle] = field(default_factory=set)
@@ -353,6 +354,7 @@ class _RemoteSources:
             completed_indices=tuple(completed_indices),
             moving=source_pin.moving,
             marked=source_pin.moving,
+            target_endpoint=source_pin.target_endpoint,
             evictions=evictions if source_pin.evict_on_finish else None,
             failure_reason=failure_reason,
             unserved=unserved,

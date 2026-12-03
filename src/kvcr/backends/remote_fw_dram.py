@@ -1133,6 +1133,7 @@ class _RemoteFWDram:
                 nvtx_state=op.nvtx_state,
                 move=move,
                 evict_on_finish=op.evictions is not None,
+                target_endpoint=op.target_endpoint,
             )
         )
 
