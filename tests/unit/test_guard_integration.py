@@ -181,10 +181,15 @@ def _make_kvcr(
         )
 
 
-def _deposit_two_blocks(kvcr: KVCR, source: int, block_bytes: int) -> None:
-    """Fill the pool, leaving resident-b in G2 and resident-a spilled to G3."""
+def _deposit_two_blocks(
+    kvcr: KVCR,
+    source: int,
+    block_bytes: int,
+    spilled_key: BlockKey = BlockKey(b"resident-a"),
+) -> None:
+    """Fill the pool, leaving resident-b in G2 and the first block on G3."""
     for key, payload in (
-        (BlockKey(b"resident-a"), b"A" * block_bytes),
+        (spilled_key, b"A" * block_bytes),
         (BlockKey(b"resident-b"), b"B" * block_bytes),
     ):
         ctypes.memmove(source, payload, block_bytes)
@@ -192,9 +197,7 @@ def _deposit_two_blocks(kvcr: KVCR, source: int, block_bytes: int) -> None:
             {key: [_mem_descriptor(end_point_name=kvcr.config.nixl_agent_name)]}
         )
         assert dict(_poll_until(kvcr, bool))[operation][key].success, key
-    assert kvcr.query((BlockKey(b"resident-a"),)) == [
-        (QueryStatus.FETCHABLE, CacheTier.G3)
-    ]
+    assert kvcr.query((spilled_key,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
 
 
 def _primary_child(
@@ -210,7 +213,8 @@ def _primary_child(
         socket_path, g3_path, control_port, mode, agent=agent, framework=source
     )
     if mode != "idle":
-        _deposit_two_blocks(kvcr, ctypes.addressof(source), slot_bytes)
+        spilled_key = BlockKey(b"spilled-b" if mode == "collision" else b"resident-a")
+        _deposit_two_blocks(kvcr, ctypes.addressof(source), slot_bytes, spilled_key)
     if mode == "stall":
         agent.block_remote_writes = True
         agent.state = "PROC"
@@ -385,7 +389,10 @@ def test_promoted_guard_serves_real_nixl_transfers(
     primary.wait(timeout=_TIMEOUT_SECONDS)
     # Promotion activates the prepared agent over the same pool.
     _wait_until(lambda: guard._serving, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
-    assert set(guard._core._block_record_map) == {BlockKey(b"resident-b")}
+    assert guard._core.query((BlockKey(b"resident-a"), BlockKey(b"resident-b"))) == [
+        (QueryStatus.MISS, None),
+        (QueryStatus.HIT, CacheTier.LOCAL_G2),
+    ]
 
     # A real UCX read through the Guard's separately registered mapping.
     source_endpoint = f"tcp://127.0.0.1:{control_port}"
@@ -685,6 +692,10 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
             assert not completed[0][1][key].success
             return
 
+        assert guard._core.resolve_hashes((ord("a"), ord("b"))) == (
+            {(("",), (page_size,)): {key: ord("b")}},
+            {ord("a"): "not_found"},
+        )
         _wait_until(lambda: bytes(destination) == second_payload, timeout=2)
         guard_agent.state = "DONE"
         _wait_until(lambda: guard_agent.released_xfers == [1], timeout=2)
@@ -703,7 +714,7 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     monkeypatch: pytest.MonkeyPatch,
     live_service: tuple[_KVCRService, Callable[..., subprocess.Popen[str]]],
 ) -> None:
-    """A Guard serves the dead primary's G2 block until a replacement adopts it."""
+    """Block hashes and their collisions survive Guard takeover and handback."""
     page_size = os.sysconf("SC_PAGE_SIZE")
     g3_path = tmp_path / "g3.data"
     control_port = free_port()
@@ -733,7 +744,7 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     peer.wait(timeout=_TIMEOUT_SECONDS)
 
     primary = spawn(
-        "_primary_child", service.socket_path, g3_path, control_port, "held"
+        "_primary_child", service.socket_path, g3_path, control_port, "collision"
     )
     _await_marker(primary, "ready")
     primary_incarnation = first_guard._pool_lease.current.incarnation
@@ -741,12 +752,9 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     primary.kill()
     primary.wait(timeout=_TIMEOUT_SECONDS)
     _wait_until(lambda: first_guard._serving, timeout=_TIMEOUT_SECONDS)
-    # The G2 half is what a Guard serves; resident-a is spilled to G3.
-    assert set(first_guard._core._block_record_map) == {BlockKey(b"resident-b")}
-    assert first_guard._core.resolve_hashes((ord("a"), ord("b"))) == (
-        {(("",), (page_size,)): {b"resident-b": ord("b")}},
-        {ord("a"): "not_found"},
-    )
+    # The adapter hashes the last byte: spilled-b (G3) collides with resident-b (G2).
+    collision = ({}, {ord("b"): "ambiguous_hash"})
+    assert first_guard._core.resolve_hashes((ord("b"),)) == collision
 
     # Inline, not a child: adoption only claims and reads, and the service's
     # pidfd on our own live pid never fires.
@@ -762,12 +770,13 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
         framework=destination,
     )
     try:
+        assert replacement._core.resolve_hashes((ord("b"),)) == collision
         assert replacement._core._remote_fw_dram._dangling_ops.dead_incarnations == {
             idle_incarnation,
             primary_incarnation,
         }
         for key, payload in (
-            (BlockKey(b"resident-a"), b"A" * page_size),
+            (BlockKey(b"spilled-b"), b"A" * page_size),
             (BlockKey(b"resident-b"), b"B" * page_size),
         ):
             operation = replacement.deliver(
