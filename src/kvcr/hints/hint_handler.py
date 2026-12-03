@@ -23,6 +23,8 @@ from .parser import _LOGGED_HINT_ISSUES, reject_hint
 from .results import HintResult, HintStatus
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from ..backends.remote_ops import _KeysToFetch
     from ..runtime.core import _KVCRCore
     from ..types import BlockKey, OpEntryResult, OpHandle
@@ -199,6 +201,8 @@ class _IndependentHintHandler(_HintHandler):
                     failures[h] = "protected"
             status = HintStatus.COMPLETED if queued else HintStatus.FAILED
         elif groups:
+            if hint.ACTION_TYPE == "kv.move":
+                self._consent_to_move(groups.values())
             core._progress.submit(
                 _KeysToFetch(
                     action_id=hint.action_id,
@@ -218,6 +222,22 @@ class _IndependentHintHandler(_HintHandler):
                 failures=failures or None,
             )
         )
+
+    def _consent_to_move(self, groups: Iterable[dict[BlockKey, int]]) -> None:
+        """Let an offloading source admit the id-less writes of this move."""
+        core = self._core
+        sources = core._remote_fw_dram._sources
+        # Caller thread: the owner thread admits source pins under the state lock.
+        with core._state_lock:
+            if sources.admit_move is None:
+                return
+            now = core._clock()
+            asked = sources.router_moves
+            for key in [key for key, expiry in asked.items() if expiry <= now]:
+                del asked[key]
+            expiry = now + core.config.operation_timeout_ms / 1000
+            for group in groups:
+                asked.update(dict.fromkeys(group, expiry))
 
     # Destination: the request's recipient.
 

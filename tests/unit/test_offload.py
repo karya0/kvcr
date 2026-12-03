@@ -12,6 +12,8 @@ from _kvcr_test_utils import (
     FakePrimaryPinning,
     _buffer_region,
     _decode_control_message,
+    _HintAction,
+    _HintEnvelope,
     _new_kvcr,
     _poll_until,
     _wait_until,
@@ -592,6 +594,91 @@ def test_echo_less_guard_move_write_moves_nothing(pairs, monkeypatch):
     pair.until(lambda: pair.idle() and _start_writes_for(target, key))
     assert source.kvcr.query([key]) == [_HIT]
     assert source.removed() == set()
+    assert remote.moved_to == {} and remote.poll() == []
+
+
+def _router_move(worker, destination):
+    """A router kv.move of key 1 from ``worker`` to ``destination``."""
+    action = _HintAction(
+        "move", "kv.move", "1.0",
+        {"destination_control_endpoint": destination, "block_hashes": [1]},
+    )  # fmt: skip
+    worker.kvcr.submit_hint(_HintEnvelope("0.1", "m1", [action]))
+
+
+def _router_move_arriving_at(pairs, monkeypatch, offload, now):
+    """The source offloads to ``offload``; its router kv.move of key 1 to the
+    target, sent at time 0, reaches the target at ``now``."""
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1])
+    remote = _RemoteDramTarget(source.kvcr._core, offload)
+    held = _hold_moves(monkeypatch, source)
+    _router_move(source, target.control.endpoint)
+    _wait_until(lambda: held)
+    source.now = now
+    source.agent.state = "DONE"
+    target.control.incoming.extend(held)
+    pair.until(lambda: pair.idle() and _start_writes_for(target, _key(1)))
+    return pair, remote
+
+
+# F1: an offloading source still serves the router kv.move it sent, whether
+# the destination is its Guard or another worker.
+@pytest.mark.parametrize(
+    "offload", [GUARD, "tcp://elsewhere:1"], ids=["to_guard", "to_worker"]
+)
+def test_router_move_on_an_offloading_source_moves(pairs, monkeypatch, offload):
+    pair, remote = _router_move_arriving_at(pairs, monkeypatch, offload, 0.5)
+    source, target, key = pair.source, pair.target, _key(1)
+    pair.until(lambda: source.removed() == {key} and pair.idle())
+    assert source.kvcr.query([key]) == [_MISS]
+    assert target.kvcr.query([key]) == [_HIT]
+    assert remote.moved_to == {} and remote.poll() == []
+    assert source.kvcr._core._remote_fw_dram._sources.router_moves == {}
+
+
+# F1: a router kv.move consent lapses with the operation timeout.
+def test_expired_router_move_consent_moves_nothing(pairs, monkeypatch):
+    pair, remote = _router_move_arriving_at(pairs, monkeypatch, GUARD, 1.5)
+    source, target, key = pair.source, pair.target, _key(1)
+    assert source.kvcr.query([key]) == [_HIT]
+    assert source.removed() == set()
+    assert target.kvcr.query([key]) == [_MISS]
+    assert remote.moved_to == {} and remote.poll() == []
+    assert source.kvcr._core._remote_fw_dram._sources.router_moves == {}
+
+
+# F1: a router kv.move consent admits one write; a later echo-less Guard write
+# of the same key moves nothing.
+def test_used_router_move_consent_admits_no_echo_less_write(pairs, monkeypatch):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    key = _key(1)
+    _router_move(source, target.control.endpoint)
+    source.agent.state = "DONE"
+    pair.until(lambda: source.removed() == {key} and pair.idle())
+    assert source.kvcr.query([key]) == [_MISS]
+    # The key returns to the source and leaves the Guard, so the Guard writes
+    # rather than answering with an invalidate.
+    with target.kvcr._core._state_lock:
+        target.kvcr._core._invalidation_handler.submit([key])
+    pair.until(lambda: target.kvcr.query([key]) == [_MISS])
+    source.store([1])
+    held = _hold_moves(monkeypatch, source)
+    assert _start(core, remote, [key], 6.0) == [key]
+    _wait_until(lambda: held)
+    request = msgspec.msgpack.decode(held[0], type=_KeysToFetch)
+    request.move_id = None  # the Guard never sees, so never echoes, an id
+    writes = _start_writes_for(target, key)
+    source.agent.state = "DONE"
+    target.control.incoming.append(msgspec.msgpack.encode(request))
+    pair.until(lambda: pair.idle() and _start_writes_for(target, key) > writes)
+    assert source.kvcr.query([key]) == [_HIT]
+    assert target.kvcr.query([key]) == [_MISS]
     assert remote.moved_to == {} and remote.poll() == []
 
 

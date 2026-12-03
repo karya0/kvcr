@@ -96,6 +96,9 @@ class _RemoteSources:
         self.admit_move: Callable[[int, frozenset[BlockKey]], set[BlockKey]] | None = (
             None
         )
+        # Keys this source asked a router kv.move to send -> consent expiry. With
+        # admit_move set, a move write without a move_id takes only these, once.
+        self.router_moves: dict[BlockKey, float] = {}
         # Owner-thread filter of an invalidation carrying a move_id:
         # (move_id, keys) -> the keys to drop. Without one, it drops nothing.
         self.invalidated: (
@@ -514,10 +517,13 @@ class _RemoteSources:
                 op.excluded.update(busy)
                 op.keys = op.keys.difference(busy)
         if op.move_id is None and op.move and self.admit_move is not None:
-            # An offloading source takes no uncorrelated move: a Guard that does
-            # not echo move_id (or answers after abandonment) must not skip admission.
-            op.excluded.update(op.keys)
-            op.keys = frozenset()
+            # An offloading source takes an uncorrelated move only for keys its
+            # own router kv.move asked for: a Guard that does not echo move_id
+            # (or answers after abandonment) must not skip admission.
+            now = kvcr._clock()
+            asked = {k for k in op.keys if self.router_moves.pop(k, 0.0) > now}
+            op.excluded.update(op.keys.difference(asked))
+            op.keys = op.keys.intersection(asked)
         elif op.move_id is not None:
             # An offload batch moves only the keys its source still admits.
             admit = self.admit_move
