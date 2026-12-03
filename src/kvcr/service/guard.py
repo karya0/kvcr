@@ -87,7 +87,9 @@ class _JsonlInventorySink:
         self.dropped = 0
         self._reported_dropped = 0
         self.lost_at_close = 0
-        self._in_flight = 0
+        # Accepted events not yet handled by the writer (queued or in flight).
+        self._pending = 0
+        self._pending_lock = threading.Lock()
         self.failed = 0
         self._thread = threading.Thread(
             target=self._run, name=f"kvcr-inventory-sink-{guard_index}", daemon=True
@@ -96,10 +98,15 @@ class _JsonlInventorySink:
 
     def __call__(self, event: InventoryEvent) -> None:
         # Owner thread, under the core lock: no logging, no blocking.
-        try:
-            self._queue.put_nowait(event)
-        except queue.Full:
-            self.dropped += 1
+        # put and count under one lock so the writer's decrement cannot
+        # precede the increment; the writer holds it only to decrement.
+        with self._pending_lock:
+            try:
+                self._queue.put_nowait(event)
+            except queue.Full:
+                self.dropped += 1
+            else:
+                self._pending += 1
 
     def close(self) -> None:
         """Stop the writer after it drains what is queued; never waits on a
@@ -107,8 +114,10 @@ class _JsonlInventorySink:
         """
         self._stop.set()
         self._thread.join(timeout=1.0)
-        if self._thread.is_alive() or not self._queue.empty():
-            self.lost_at_close = self._queue.qsize() + self._in_flight
+        with self._pending_lock:
+            lost = self._pending
+        if lost:
+            self.lost_at_close = lost
             logger.warning(
                 "KVCR Guard inventory sink closed with %d events unwritten",
                 self.lost_at_close,
@@ -147,7 +156,6 @@ class _JsonlInventorySink:
                     if self._stop.is_set():
                         return
                     continue
-                self._in_flight = 1
                 try:
                     self._report_drops()
                     if file is None:
@@ -160,7 +168,8 @@ class _JsonlInventorySink:
                         self.failed += 1
                         self._log("KVCR Guard inventory sink write failed: %s", error)
                 finally:
-                    self._in_flight = 0
+                    with self._pending_lock:
+                        self._pending -= 1
         finally:
             if file is not None:
                 file.close()
