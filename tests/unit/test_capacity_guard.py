@@ -135,7 +135,8 @@ def test_l1_first_write_configures_and_is_the_cores_first_read(capacity):
 @pytest.mark.parametrize(
     "late",
     [
-        _request("tcp://w2:1", layouts=[("", 32)]),
+        # Larger than the 32-byte test pool, and one pool too many.
+        _request("tcp://w2:1", layouts=[("", 64)]),
         _request("tcp://w2:1", layouts=[("", 16), ("b", 16)]),
     ],
     ids=["block_size", "pool_count"],
@@ -241,6 +242,7 @@ def guard_pair(monkeypatch):
     pair = _Pair()
     pair.source.kvcr._core._key_adapter = _PrefixAdapter()
     pair.source.deposit(_KEY)
+    pair.target.control.close = lambda: None
     gate = _FirstWriterGate(pair.target.control)
     gate._initialized = True
     gate.pool_layouts, gate.compatibility_digest = _LAYOUT, _DIGEST
