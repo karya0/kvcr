@@ -12,7 +12,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping
 from itertools import islice
 from math import ceil, gcd
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
@@ -230,6 +230,9 @@ class _KVCRCore:
             self.framework_control is not None or self._key_adapter is not None
         )
         self._inventory_sink_callback = bindings.inventory_sink
+        # Set by a Guard: called with (receipt, completed hashes) when a
+        # kv.prefetch/kv.move with this node as destination settles.
+        self._hint_ack_sink: Callable[[Any, tuple[int, ...]], None] | None = None
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram

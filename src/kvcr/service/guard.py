@@ -15,11 +15,15 @@ import socket
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from typing import Any
+from typing import Any, NamedTuple
+
+import msgspec
 
 from ..api import KVCRBindings
+from ..backends.remote_ops import _CONTROL_DECODER, _KeysToFetch
 from ..backends.local_disk import _G3Residency
 from ..config import (
     KVCRBackendConfigs,
@@ -67,6 +71,17 @@ _Lease = PidfdLiveness
 
 _SINK_QUEUE_MAX = 4096
 _SINK_LOG_INTERVAL_SECONDS = 10.0
+# Checked (endpoint, incarnation) peers a capacity-only Guard remembers.
+_GATE_PEERS_MAX = 1024
+
+
+class _HintAck(NamedTuple):
+    """R1: block hashes a kv.prefetch/kv.move landed on this Guard."""
+
+    action_type: str
+    action_id: str | None
+    message_id: str | None
+    block_hashes: tuple[int, ...]
 
 
 class _JsonlInventorySink:
@@ -81,7 +96,9 @@ class _JsonlInventorySink:
     def __init__(self, path: str, guard_index: int) -> None:
         self._path = path
         self._guard_index = guard_index
-        self._queue: queue.Queue[InventoryEvent] = queue.Queue(_SINK_QUEUE_MAX)
+        self._queue: queue.Queue[InventoryEvent | _HintAck] = queue.Queue(
+            _SINK_QUEUE_MAX
+        )
         self._stop = threading.Event()
         self._last_log = float("-inf")
         self.dropped = 0
@@ -96,7 +113,15 @@ class _JsonlInventorySink:
         )
         self._thread.start()
 
-    def __call__(self, event: InventoryEvent) -> None:
+    def ack(self, receipt: Any, block_hashes: tuple[int, ...]) -> None:
+        """Queue one R1 ack line; same non-blocking path as inventory events."""
+        self(
+            _HintAck(
+                receipt.action_type, receipt.action_id, receipt.message_id, block_hashes
+            )
+        )
+
+    def __call__(self, event: InventoryEvent | _HintAck) -> None:
         # Owner thread, under the core lock: no logging, no blocking.
         # put and count under one lock so the writer's decrement cannot
         # precede the increment; the writer holds it only to decrement.
@@ -174,7 +199,18 @@ class _JsonlInventorySink:
             if file is not None:
                 file.close()
 
-    def _line(self, event: InventoryEvent) -> str:
+    def _line(self, event: InventoryEvent | _HintAck) -> str:
+        if isinstance(event, _HintAck):
+            return json.dumps(
+                {
+                    "guard_index": self._guard_index,
+                    "kind": "hint_completed",
+                    "action_type": event.action_type,
+                    "action_id": event.action_id,
+                    "message_id": event.message_id,
+                    "block_hashes": list(event.block_hashes),
+                }
+            )
         hashes = event.block_hashes
         return json.dumps(
             {
@@ -296,6 +332,114 @@ def _with_g3(
     for key, g3 in g3_records.items():
         records[key].g3 = g3
     return records
+
+
+class _FirstWriterGate:
+    """Control channel of a capacity-only Guard, checking kv.prefetch/kv.move
+    requests (_KeysToFetch) only.
+
+    The first request carrying pool layouts and a compatibility digest that
+    the Guard can hold fixes both. Later requests are checked once per
+    (endpoint, incarnation) peer; a peer that has not been checked and sends
+    no layout is dropped without being remembered, so it can still pass once
+    it does. Before the first writer every other message is dropped; after
+    it they pass untouched. One reader at a time: the Guard actor until the
+    first writer, then the core's progress thread.
+    """
+
+    def __init__(self, channel: ZmqPeerControlChannel) -> None:
+        self._channel = channel
+        self._initialized = False
+        self._held: list[tuple[bytes, float]] = []
+        self._peers: OrderedDict[tuple[str | None, str | None], bool] = OrderedDict()
+        self.pool_layouts: list[tuple[str, int]] | None = None
+        self.compatibility_digest: str | None = None
+
+    @property
+    def endpoint(self) -> str | None:
+        return self._channel.endpoint
+
+    def control_bind_address(self) -> tuple[str, int]:
+        return self._channel.control_bind_address()
+
+    def initialize(self) -> None:
+        # Bound at Guard start; the core's own initialize must not rebind.
+        if not self._initialized:
+            self._channel.initialize()
+            self._initialized = True
+
+    def send(self, endpoint: str, message: bytes) -> bool:
+        return self._channel.send(endpoint, message)
+
+    def wait_for_input(self, wake_fd: int, timeout: float) -> bool:
+        return bool(self._held) or self._channel.wait_for_input(wake_fd, timeout)
+
+    def recv(self) -> list[tuple[bytes, float]]:
+        held, self._held = self._held, []
+        return held + [m for m in self._channel.recv() if self._admit(m[0])]
+
+    def close(self) -> None:
+        self._channel.close()
+
+    def take_first_writer(self, fits: Callable[[list[tuple[str, int]]], bool]) -> bool:
+        """Read before any core exists; True once a first writer is held."""
+        for message, received_at in self._channel.recv():
+            if self.pool_layouts is not None:
+                if self._admit(message):
+                    self._held.append((message, received_at))
+                continue
+            request = self._request(message)
+            if (
+                request is None
+                or request.compatibility_digest is None
+                or not request.pool_layouts
+            ):
+                continue  # nothing to configure from: dropped
+            layouts = [(str(name), int(size)) for name, size in request.pool_layouts]
+            if not fits(layouts):
+                logger.warning("KVCR capacity Guard dropped an unusable first layout")
+                continue
+            self.pool_layouts = layouts
+            self.compatibility_digest = request.compatibility_digest
+            self._remember(request, True)
+            self._held.append((message, received_at))
+        return self.pool_layouts is not None
+
+    @staticmethod
+    def _request(message: bytes) -> _KeysToFetch | None:
+        if b"keys_to_fetch" not in message:
+            return None
+        try:
+            payload = _CONTROL_DECODER.decode(message)
+        except (TypeError, msgspec.DecodeError):
+            return None
+        return payload if isinstance(payload, _KeysToFetch) else None
+
+    def _admit(self, message: bytes) -> bool:
+        request = self._request(message)
+        if request is None:
+            return True  # not a _KeysToFetch (or malformed: the core decides)
+        peer = (request.sender_control_endpoint, request.sender_incarnation)
+        known = self._peers.get(peer)
+        if known is not None:
+            return known
+        if request.compatibility_digest is None or request.pool_layouts is None:
+            return False
+        layouts = [(name, size) for name, size in request.pool_layouts]
+        compatible = (
+            request.compatibility_digest == self.compatibility_digest
+            and layouts == self.pool_layouts
+        )
+        if not compatible:
+            logger.warning("KVCR capacity Guard refuses incompatible peer %s", peer)
+        self._remember(request, compatible)
+        return compatible
+
+    def _remember(self, request: _KeysToFetch, compatible: bool) -> None:
+        peer = (request.sender_control_endpoint, request.sender_incarnation)
+        self._peers[peer] = compatible
+        if len(self._peers) > _GATE_PEERS_MAX:
+            self._peers.popitem(last=False)
 
 
 class _RecoveryState:
@@ -495,7 +639,7 @@ class _Guard:
         spec: KVCRPoolSpec,
         failure_callback: Callable[..., None] | None = None,
         *,
-        compatibility_digest: str,
+        compatibility_digest: str | None,
         guard_index: int = 0,
         pool_sizes_bytes: tuple[int, ...],
         owner: _KVCRPoolOwner | None = None,
@@ -503,6 +647,7 @@ class _Guard:
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
         inventory_sink_path: str | None = None,
+        control: tuple[str, int, str | None] | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -519,7 +664,18 @@ class _Guard:
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
         self._configured: _TierConfig | None = None
-        self._recovery = _RecoveryState(spec, compatibility_digest, pool_sizes_bytes)
+        self._recovery = _RecoveryState(
+            spec, compatibility_digest or "", pool_sizes_bytes
+        )
+        # Capacity-only: serves its own control address, no claimant, no lease.
+        self._gate: _FirstWriterGate | None = None
+        if control is not None:
+            host, port, advertise_host = control
+            channel = ZmqPeerControlChannel(host, port, advertise_host or host)
+            if advertise_host is None:
+                # As with a claim: peers answer the routes its requests carry.
+                channel.endpoint = None
+            self._gate = _FirstWriterGate(channel)
         self._core = None
         # Released cores still registering; _poll closes each once registered.
         self._orphans: list[_KVCRCore] = []
@@ -577,6 +733,10 @@ class _Guard:
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
+        if self._gate is not None:
+            # Bound now so a taken port fails startup, not the first writer.
+            self._gate.initialize()
+            self._control = self._gate
         self._thread.start()
 
     def claim(
@@ -686,6 +846,11 @@ class _Guard:
         with self._phase_lock:
             if self._closing:
                 raise KVCRServiceError("KVCR pool registry is closed")
+            if self._gate is not None:
+                raise KVCRServiceError(
+                    f"KVCR Guard {self._guard_index} serves capacity only; "
+                    "claims are refused"
+                )
             if self._failure is not None:
                 raise self._failure
             if self._reserved is not None:
@@ -1101,6 +1266,9 @@ class _Guard:
                     self._orphans.remove(orphan)
             if self._serving:
                 self._core.poll_completed()
+            elif self._gate is not None:
+                if self._gate.take_first_writer(self._layout_fits):
+                    self._serve_capacity()
             else:
                 if self._core is not None:
                     # Preparation runs in the background; report its failure here.
@@ -1112,6 +1280,41 @@ class _Guard:
         except BaseException as error:  # noqa: BLE001 - promotion/close observes it
             self._record_background_failure(error)
         return False
+
+    def _layout_fits(self, pool_layouts: list[tuple[str, int]]) -> bool:
+        """Whether a first writer's layout can describe this Guard's pools."""
+        if len(pool_layouts) != len(self._recovery._pool_sizes_bytes):
+            return False
+        try:
+            _TierConfig(pool_layouts, None)
+        except (TypeError, ValueError, msgspec.ValidationError):
+            return False
+        return all(
+            0 < block <= size
+            for (_, block), size in zip(pool_layouts, self._recovery._pool_sizes_bytes)
+        )
+
+    def _serve_capacity(self) -> None:
+        """Set the pool up under the first writer's layout and serve at once.
+
+        Reuses the claim path's configure/prepare/serve steps; nothing is
+        recovered, and the held first message is the core's first read.
+        """
+        started = time.monotonic()
+        gate = self._gate
+        self._recovery._compatibility_digest = gate.compatibility_digest
+        self._recovery.configure(gate.pool_layouts)
+        self._configured = _TierConfig(gate.pool_layouts, None)
+        self._prepare_core()
+        self._serve({}, started, time.monotonic())
+        with self._phase_lock:
+            self._phase = _Phase.STANDBY
+        logger.info(
+            "KVCR_EVENT guard_capacity_configured guard=%d control=%s layouts=%s",
+            self._guard_index,
+            gate.endpoint,
+            gate.pool_layouts,
+        )
 
     def _record_background_failure(self, error: BaseException) -> None:
         with self._phase_lock:
@@ -1223,6 +1426,8 @@ class _Guard:
                 ),
             ),
         )
+        if self._inventory_sink is not None:
+            core._hint_ack_sink = self._inventory_sink.ack
         self._core = core
         self._log_promotion_stage("core_init_done")
         # Registration can take long; promotion's start() waits for it.

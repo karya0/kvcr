@@ -48,6 +48,9 @@ class RemoteFWDramOptions(msgspec.Struct, frozen=True):
     opportunistic_query: bool = False
     metadata_retry_interval_ms: int = 100
     backend: str = "UCX"
+    # Sent with this node's pool layouts on every kv.prefetch/kv.move request
+    # to a destination; a capacity-only Guard requires both.
+    compatibility_digest: str | None = None
 
 
 class G3Options(msgspec.Struct, frozen=True, kw_only=True):

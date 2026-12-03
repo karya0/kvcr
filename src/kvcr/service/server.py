@@ -83,11 +83,14 @@ class _PoolRegistry:
         guard_count: int,
         pool_sizes_bytes: tuple[int, ...],
         journal_bytes: int,
-        compatibility_digest: str,
+        compatibility_digest: str | None,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
         inventory_sink_path: str | None = None,
+        control: tuple[str, int, str | None] | None = None,
     ) -> None:
+        if control is not None and guard_count != 1:
+            raise ValueError("a capacity-only Guard service runs exactly one Guard")
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
@@ -122,6 +125,7 @@ class _PoolRegistry:
                         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
                         startup_timeout_seconds=startup_timeout_seconds,
                         inventory_sink_path=inventory_sink_path,
+                        control=control,
                     )
                 except BaseException:
                     # Nothing has recorded this pool group yet, so the sweep
@@ -442,7 +446,7 @@ class _ThreadingUnixServer(
         self,
         socket_path: str | os.PathLike[str],
         registry: _PoolRegistry,
-        compatibility_digest: str,
+        compatibility_digest: str | None,
     ) -> None:
         self.registry = registry
         registry.on_uncontained_failure = self.fail
@@ -472,7 +476,11 @@ class _ThreadingUnixServer(
         request: _Claim,
         liveness: PidfdLiveness,
     ) -> "tuple[_Granted, tuple[int, int, _Lease]]":
-        if request.compatibility_digest != self.compatibility_digest:
+        # None: a capacity-only Guard, which refuses the claim itself.
+        if (
+            self.compatibility_digest is not None
+            and request.compatibility_digest != self.compatibility_digest
+        ):
             raise KVCRServiceError(
                 "KVCR compatibility digest does not match the service"
             )
@@ -541,11 +549,12 @@ class _KVCRService:
         pool_dir: str | os.PathLike[str],
         guard_count: int,
         pool_sizes_bytes: tuple[int, ...],
-        compatibility_digest: str,
+        compatibility_digest: str | None,
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
         inventory_sink_path: str | None = None,
+        control: tuple[str, int, str | None] | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -571,6 +580,7 @@ class _KVCRService:
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
             inventory_sink_path,
+            control,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -735,7 +745,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="pool_sizes_bytes",
         required=True,
     )
-    parser.add_argument("--compatibility-digest", required=True)
+    parser.add_argument(
+        "--compatibility-digest",
+        help="required for claim mode; refused with --control-port",
+    )
+    parser.add_argument(
+        "--control-port",
+        type=int,
+        help="capacity-only Guard: serve this control port with no claimant; the "
+        "first writer fixes the pool layout and digest (requires --guard-count 1)",
+    )
+    parser.add_argument("--control-host", default="0.0.0.0")
+    parser.add_argument(
+        "--control-advertise-host",
+        help="host peers reach the capacity-only Guard at (e.g. the pod IP)",
+    )
     parser.add_argument("--health-host", default="127.0.0.1")
     parser.add_argument(
         "--health-port", type=int, help="enable /live and /ready HTTP probes"
@@ -775,6 +799,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
+    if args.control_port is None:
+        if args.compatibility_digest is None:
+            parser.error("--compatibility-digest is required without --control-port")
+        if args.control_advertise_host is not None:
+            parser.error("--control-advertise-host requires --control-port")
+    else:
+        if not 1 <= args.control_port <= 65535:
+            parser.error("--control-port must be between 1 and 65535")
+        if args.guard_count != 1:
+            parser.error("--control-port requires --guard-count 1")
+        if args.compatibility_digest is not None:
+            parser.error(
+                "--compatibility-digest is refused with --control-port; "
+                "the first writer sets it"
+            )
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):
@@ -848,6 +887,13 @@ def main() -> None:
                     ),
                     startup_timeout_seconds=args.startup_timeout_seconds,
                     inventory_sink_path=args.inventory_sink_path,
+                    control=None
+                    if args.control_port is None
+                    else (
+                        args.control_host,
+                        args.control_port,
+                        args.control_advertise_host,
+                    ),
                 )
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
                 logger.info(

@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 import msgspec
@@ -134,6 +134,8 @@ class _PendingHint:
     remaining: int
     # Move keys for which the owner has queued the source handoff.
     handed_off: set[BlockKey] | None
+    # Hashes this destination now holds, for the R1 ack.
+    completed: list[int] = field(default_factory=list)
 
 
 class _IndependentHintHandler(_HintHandler):
@@ -367,9 +369,16 @@ class _IndependentHintHandler(_HintHandler):
                 or (pending.handed_off is not None and key not in pending.handed_off)
             ):
                 failures[block_hash] = reason
+            else:
+                pending.completed.append(block_hash)
         pending.remaining -= 1
         if pending.remaining:
             return
+        ack = self._core._hint_ack_sink
+        if ack is not None and pending.completed:
+            # R1: a Dynamo-side registrar publishes what landed here; partial
+            # successes count, so this runs whatever the final status.
+            ack(receipt, tuple(pending.completed))
         self._core._hints_dispatcher.report(
             msgspec.structs.replace(
                 receipt,

@@ -226,7 +226,25 @@ uv run kvcr-service \
   --compatibility-digest example-model-layout
 ```
 
-The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, and HTTP health options are optional.
+The five flags above are required in claim mode. A capacity-only Guard (below) replaces `--compatibility-digest` with `--control-port`. Logging, heartbeat fencing, Guard startup timeout, and HTTP health options are optional.
+
+#### Capacity-only Guard (PoC)
+
+With `--control-port` the service runs one Guard (`--guard-count 1`) that no worker claims. It binds `--control-host:--control-port` itself (default host `0.0.0.0`) and advertises `tcp://<--control-advertise-host>:<port>`; without an advertise host it replies on the routes its requests carry. It holds blocks copied or moved to it (router `kv.prefetch`/`kv.move` with the Guard as destination) and serves fetches, with no lease, heartbeat, promotion or recovery. Claims are refused.
+
+There is no start-time layout or digest: the first `kv.prefetch`/`kv.move` request carrying pool layouts and a compatibility digest that fit the Guard's pools fixes both, and the Guard then sets up its core. A worker sends them when `RemoteFWDramOptions.compatibility_digest` is set. Every later request is checked once per (endpoint, incarnation); an incompatible peer is dropped alone and the Guard keeps serving. Before the first writer, every other message is dropped.
+
+With `--inventory-sink-path`, each such request that lands blocks on the Guard also writes one `{"kind": "hint_completed", "action_type", "action_id", "message_id", "block_hashes"}` line (the R1 ack), for a registrar that publishes the Guard's holdings.
+
+MISSING (PoC P2s, not handled):
+
+- A first writer that is wrong but fits the pools still wins; only a restart re-chooses the layout.
+- The remote backend is always UCX and G3 is off.
+- A peer's refusal is remembered until it restarts (new incarnation); the cache holds 1024 peers and drops the oldest.
+- The control socket is created on the main thread, read on the Guard thread until the first writer, then on the core's progress thread. These hand-offs are sequential, never concurrent.
+- The first request waits for NIXL registration of the Guard's pools before its fetch starts. On a large pool the source may evict the blocks in the meantime, so warm the Guard with a small first request.
+- R1 acks are written only through the JSONL sink. Lines are dropped when its queue is full. There is no ack for blocks the Guard later evicts, and removed inventory events carry no hash (the #210 index clears it first).
+- Aggregated workers only: a disaggregated decode worker receives no hints.
 
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 
@@ -244,7 +262,10 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | `--pool-dir` | Writable directory holding the pool files |
 | `--guard-count` | Number of Guard-owned pool groups available by index |
 | `--pool-sizes-gb` | Comma-separated usable sizes of the ordered pools in every group |
-| `--compatibility-digest` | Exact digest every claimant must provide |
+| `--compatibility-digest` | Exact digest every claimant must provide; required in claim mode, refused with `--control-port` |
+| `--control-port` | Capacity-only Guard: serve this control port with no claimant (requires `--guard-count 1`) |
+| `--control-host` | Capacity-only Guard bind host; defaults to `0.0.0.0` |
+| `--control-advertise-host` | Host peers reach the capacity-only Guard at (e.g. the pod IP) |
 | `--heartbeat-timeout-ms` | Opt in to Guard promotion after a missed heartbeat; omitted means pidfd-only detection. Workers send heartbeats every 50 ms; minimum timeout is 1000 ms. |
 | `--startup-timeout-seconds` | Guard core startup budget; defaults to 60 s. Raise it for large pools, whose registration takes longer. |
 | `--inventory-sink-path` | Test aid: append each Guard inventory event to this file as one JSON line (`guard_index`, `keys`, `tier`, `removed`, `block_hashes`; keys and bytes hashes as hex). All Guards share the path; each line carries its `guard_index`. Events are queued to a writer thread and dropped (logged, rate-limited) if it falls behind. The sink emits no stored events for blocks adopted from a recovery journal and no removed events on hand-back or close, so the file is not a complete inventory of the Guard's contents. Consumer caveat: u64 hashes above 2^53 are JSON numbers and lose precision in float-based parsers. |

@@ -783,6 +783,10 @@ class _RemoteFWDram:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, _TargetMetadataAck):
             payload.source_control_endpoint = endpoint
+        digest = self._options.compatibility_digest
+        if digest is not None and isinstance(payload, _KeysToFetch):
+            payload.pool_layouts = [tuple(layout) for layout in kvcr.pool_layouts]
+            payload.compatibility_digest = digest
         includes_metadata = (
             not isinstance(
                 payload,
