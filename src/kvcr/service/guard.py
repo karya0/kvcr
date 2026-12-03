@@ -588,14 +588,20 @@ class _Guard:
         self._thread.start()
 
     def claim(
-        self, liveness: PidfdLiveness, tier_config: _TierConfig, bind: tuple[str, int]
+        self,
+        liveness: PidfdLiveness,
+        tier_config: _TierConfig,
+        bind: tuple[str, int],
+        advertise_host: str | None = None,
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give this pool group to a primary, with its Guard's endpoint.
         Reserved on the requesting thread: a mid-transition pool answers busy
         immediately instead of queueing the claimant.
         """
         self._reserve_claim()
-        return self._submit(_Command("claim", (liveness, tier_config, bind)))
+        return self._submit(
+            _Command("claim", (liveness, tier_config, bind, advertise_host))
+        )
 
     def release(self, lease: "_Lease") -> None:
         """End a lease. The pool keeps its Guard, and the Guard its records."""
@@ -900,7 +906,11 @@ class _Guard:
         return True
 
     def _claim(
-        self, liveness: PidfdLiveness, tier_config: _TierConfig, bind: tuple[str, int]
+        self,
+        liveness: PidfdLiveness,
+        tier_config: _TierConfig,
+        bind: tuple[str, int],
+        advertise_host: str | None = None,
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give the pool to a primary, and take up the endpoint it named.
         All fallible work runs before the lease exists, and commit and refusal
@@ -913,7 +923,9 @@ class _Guard:
             # from_shared_listener detaches its argument; give it a duplicate.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
-                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                control = ZmqPeerControlChannel.from_shared_listener(
+                    duplicate, advertise_host
+                )
             except BaseException:
                 duplicate.close()
                 raise

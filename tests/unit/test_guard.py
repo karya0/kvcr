@@ -808,6 +808,7 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
         _source_index_enabled=False,
         _key_history_enabled=False,
     )
+
     def publish_under_lock():
         callers.append(threading.get_ident())
         with core._state_lock:
@@ -1299,3 +1300,25 @@ def test_a_release_drops_its_mirror_after_handing_back_what_it_can(
     elif mode == "serving":
         assert guard._serving is False
         assert guard._core is None
+
+
+@pytest.mark.parametrize("advertise", [None, "10.1.2.3"])
+def test_claim_passes_the_advertise_host_to_the_guard_endpoint(advertise) -> None:
+    """The claim's advertise host becomes the Guard's control endpoint; absent,
+    the endpoint stays None as before."""
+    guard = _configurable_guard()
+    guard._adopt = Mock(side_effect=RuntimeError("stop after adopt"))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with pytest.raises(RuntimeError, match="stop after adopt"):
+        guard._claim(Mock(), _tier(16), ("127.0.0.1", port), advertise)
+    control = guard._adopt.call_args.args[0]
+    try:
+        assert control.endpoint == (
+            None if advertise is None else f"tcp://{advertise}:{port}"
+        )
+    finally:
+        control.close()
+    # The failed claim gave its listener back.
+    assert guard._pool_lease.listener is None
