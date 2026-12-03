@@ -28,6 +28,12 @@ class _RemoteDramTarget:
         self._core = core
         self._endpoint = endpoint
         self._outcomes: list[tuple[BlockKey, bool]] = []
+        # Moved keys -> (remote endpoint, hash), so they can be fetched back
+        # without a router hint; a failed fetch removes the entry.
+        self.moved_to: dict[BlockKey, tuple[str, int]] = {}
+        # Keys sent to this remote and their deadlines; other moves (a router's
+        # kv.move elsewhere) are not recorded.
+        self._sent: dict[BlockKey, float] = {}
         core._remote_fw_dram._sources.move_finished = self._move_finished
 
     def admits(self, key: BlockKey, record: "_BlockRecord") -> bool:
@@ -46,6 +52,9 @@ class _RemoteDramTarget:
         self, keys: Collection[BlockKey], deadline: float
     ) -> Collection[BlockKey]:
         core = self._core
+        now = core._clock()
+        self._sent = {key: until for key, until in self._sent.items() if until > now}
+        self._sent.update(dict.fromkeys(keys, deadline))
         groups = core.resolve_keys(keys)
         core._progress.submit(
             _KeysToFetch(
@@ -62,7 +71,14 @@ class _RemoteDramTarget:
         self, marked: tuple[BlockKey, ...], kept: tuple[BlockKey, ...]
     ) -> None:
         kept_keys = set(kept)
-        self._outcomes.extend((key, key not in kept_keys) for key in marked)
+        records = self._core._block_record_map
+        for key in marked:
+            moved = key not in kept_keys
+            self._outcomes.append((key, moved))
+            # The source copy drops later, in the invalidation drain.
+            sent = self._sent.pop(key, None) is not None
+            if sent and moved and type(block_hash := records[key].block_hash) is int:
+                self.moved_to[key] = (self._endpoint, block_hash)
 
     def poll(self) -> Iterable[tuple[BlockKey, bool]]:
         outcomes, self._outcomes = self._outcomes, []
@@ -70,4 +86,6 @@ class _RemoteDramTarget:
 
     def close(self) -> None:
         self._outcomes.clear()
+        self.moved_to.clear()
+        self._sent.clear()
         self._core._remote_fw_dram._sources.move_finished = None

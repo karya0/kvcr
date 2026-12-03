@@ -984,13 +984,26 @@ class _LocalDram:
     ) -> bool:
         refs = self._prepare_fetch(residency_op, key)
         if refs:
+            source = residency_op.fill_sources[key]
+            named = residency_op.named_source
+            evict = residency_op.evict_on_finish
+            moved = self._kvcr._moved_to.get(key) if named is None else None
+            if moved is not None and source is CacheTier.REMOTE_G2:
+                # A moved key deferred for capacity still reads from its remote.
+                named = _NamedSource(
+                    moved[0],
+                    residency_op.key_layout,
+                    None,
+                    block_hashes={key: moved[1]},
+                )
+                evict = False
             self._kvcr._start_local_fill(
-                residency_op.fill_sources[key],
+                source,
                 {key: refs},
                 residency_op.request_id,
                 residency_op.deadline,
-                evict_on_finish=residency_op.evict_on_finish,
-                named_source=residency_op.named_source,
+                evict_on_finish=evict,
+                named_source=named,
             )
         return key in residency_op.results
 

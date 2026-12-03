@@ -376,3 +376,75 @@ def test_offload_config_is_validated():
         build({"offload_max_in_flight": 0})
     with pytest.raises(ValueError, match="between 0 and 100"):
         build({"offload_low_watermark_percent": 101})
+
+
+_FETCHABLE = (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+
+
+def _start_writes_to(peer, endpoint) -> int:
+    return sum(
+        sent == endpoint and _decode_control_message(raw)["type"] == "start_write"
+        for sent, raw in peer.control.sent
+    )
+
+
+def _moved_pair(pairs):
+    """Source moves key 1 to the target by watermark; returns the pair."""
+    pair = pairs(slots=4, watermark=50)
+    source = pair.source
+    source.store([1, 2, 3])  # 1 free of 4, below the 2-slot watermark
+    source.agent.state = "DONE"
+    pair.until(lambda: source.kvcr._core._offloader.moved == 1 and pair.idle())
+    assert source.kvcr._core._moved_to == {_key(1): (GUARD, 1)}
+    return pair
+
+
+# Moved-to record: query and fetch back without a hint.
+def test_moved_key_is_fetchable_without_a_hint_and_reads_back(pairs):
+    pair = _moved_pair(pairs)
+    source, target = pair.source, pair.target
+    # No request id, no hint: the moved key is FETCHABLE from REMOTE_G2.
+    assert source.kvcr.query([_key(1), _key(2), _key(9)]) == [
+        _FETCHABLE,
+        _HIT,
+        _MISS,
+    ]
+    ctypes.memset(source.local, 0, len(source.local))
+    target.agent.state = "DONE"
+    writes = _start_writes_to(source, GUARD)
+    handle = source.kvcr.fetch([_key(1)])
+    pair.until(lambda: handle in source.results and pair.idle())
+    result = source.results.pop(handle)[_key(1)]
+    assert result.success
+    assert _start_writes_to(source, GUARD) == writes + 1
+    assert bytes([1]) * 16 in bytes(source.local)
+    assert source.kvcr.release([result.release_handle]) == [
+        (result.release_handle, True)
+    ]
+    assert _key(1) in source.kvcr._core._moved_to  # the Guard still holds it
+
+
+def test_failed_fetch_back_clears_the_moved_to_entry(pairs):
+    pair = _moved_pair(pairs)
+    source, target = pair.source, pair.target
+    with target.kvcr._core._state_lock:
+        target.kvcr._core._invalidation_handler.submit([_key(1)])
+    pair.until(lambda: target.kvcr.query([_key(1)]) == [_MISS])
+    target.agent.state = "DONE"
+    handle = source.kvcr.fetch([_key(1)])
+    pair.until(lambda: handle in source.results and pair.idle())
+    assert not source.results.pop(handle)[_key(1)].success
+    assert _key(1) not in source.kvcr._core._moved_to
+    assert source.kvcr.query([_key(1)]) == [_MISS]
+
+
+def test_non_moved_keys_do_not_use_the_moved_to_record(pairs):
+    pair = _moved_pair(pairs)
+    source = pair.source
+    writes = _start_writes_to(source, GUARD)
+    handle = source.kvcr.fetch([_key(9)])
+    pair.until(lambda: handle in source.results and pair.idle())
+    assert not source.results.pop(handle)[_key(9)].success
+    assert _start_writes_to(source, GUARD) == writes
+    assert not source.kvcr._core._moved_fetches
+    assert source.kvcr._core._moved_to == {_key(1): (GUARD, 1)}

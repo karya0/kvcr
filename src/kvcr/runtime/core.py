@@ -367,13 +367,19 @@ class _KVCRCore:
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
         self._offloader = None
+        # Moved-to records of the offload target (key -> endpoint, hash), and
+        # the fetches reading them back, by handle.
+        self._moved_to: dict[BlockKey, tuple[str, int]] = {}
+        self._moved_fetches: dict[OpHandle, tuple[BlockKey, ...]] = {}
         if offload_config is not None and self.config.offload_low_watermark_percent:
             from ..backends.remote_offload import _RemoteDramTarget
             from .offload import _Offloader
 
+            target = _RemoteDramTarget(self, offload_config.endpoint)
+            self._moved_to = target.moved_to
             self._offloader = _Offloader(
                 self,
-                _RemoteDramTarget(self, offload_config.endpoint),
+                target,
                 low_watermark_percent=self.config.offload_low_watermark_percent,
                 max_in_flight=self.config.offload_max_in_flight,
                 backoff_ms=self.config.offload_backoff_ms,
@@ -612,6 +618,9 @@ class _KVCRCore:
                 statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
             elif record is not None and record.g3 is not None:
                 statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
+            # This node moved the block to a remote KVCR; no hint is needed.
+            elif key in self._moved_to:
+                statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
                 statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
@@ -879,6 +888,8 @@ class _KVCRCore:
                 else None
             )
             sources = {}
+            moved_to = self._moved_to if named_source is None else {}
+            moved: dict[str, dict[BlockKey, int]] = {}
             for key in ordered_keys:
                 record = self._block_record_map.get(key)
                 residency = record.local_dram if record is not None else None
@@ -895,6 +906,10 @@ class _KVCRCore:
                             "fetch layout must match existing G3 key layout"
                         )
                     sources[key] = CacheTier.G3
+                elif key in moved_to:
+                    endpoint, block_hash = moved_to[key]
+                    moved.setdefault(endpoint, {})[key] = block_hash
+                    sources[key] = CacheTier.REMOTE_G2
                 elif request_id is not None and self._remote_fw_dram.query(
                     key, request_id
                 ):
@@ -920,11 +935,29 @@ class _KVCRCore:
                         key: destination
                         for key, destination in destinations.items()
                         if sources[key] is source
+                        and not any(key in keys for keys in moved.values())
                     },
                     request_id,
                     deadline,
                     evict_on_finish=evict,
                     named_source=named_source,
+                )
+            # Moved keys read back from their remote, each under its own named
+            # source so request advice and the op's other keys are untouched.
+            for endpoint, hashes in moved.items():
+                self._start_local_fill(
+                    CacheTier.REMOTE_G2,
+                    {k: d for k, d in destinations.items() if k in hashes},
+                    request_id,
+                    deadline,
+                    evict_on_finish=False,
+                    named_source=_NamedSource(
+                        endpoint, declaration, None, block_hashes=hashes
+                    ),
+                )
+            if moved:
+                self._moved_fetches[op_handle] = tuple(
+                    key for hashes in moved.values() for key in hashes
                 )
         return op_handle
 
@@ -957,6 +990,12 @@ class _KVCRCore:
         self._completion_queue = []
         if self._independent_hint_handler._pending_operations:
             completed = self._independent_hint_handler.finish(completed)
+        if self._moved_fetches:
+            for handle, entries in completed:
+                for key in self._moved_fetches.pop(handle, ()):
+                    result = entries.get(key)
+                    if result is None or not result.success:
+                        self._moved_to.pop(key, None)
         if self._nvtx_operations:
             for handle, _ in completed:
                 trace = self._nvtx_operations.pop(handle, None)
