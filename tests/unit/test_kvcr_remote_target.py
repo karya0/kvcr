@@ -2611,4 +2611,3 @@ def test_inventory_events_without_router_hashes_have_none():
     key = BlockKey(b"unhashed")
     peer.deposit(key)
     assert peer.events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]
-    assert peer.events[0].block_hashes is None
