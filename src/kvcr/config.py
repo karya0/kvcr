@@ -62,10 +62,20 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
+class RemoteOffloadOptions(msgspec.Struct, frozen=True):
+    """A remote KVCR (e.g. a DRAM Guard) that local DRAM offloads to.
+
+    ``endpoint`` is its control endpoint; it pulls and moves the blocks.
+    """
+
+    endpoint: str
+
+
 class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     framework_regions: list[RegionDescriptor] = msgspec.field(default_factory=list)
     local_dram: LocalDramOptions | None = None
     g3: G3Options | None = None
+    remote_offload: RemoteOffloadOptions | None = None
     remote_fw_dram: RemoteFWDramOptions = msgspec.field(
         default_factory=RemoteFWDramOptions
     )
@@ -143,6 +153,10 @@ class KVCRConfig(msgspec.Struct, frozen=True):
     operation_timeout_ms: int = 1000
     abandon_timeout_ms: int = 5000
     capacity_low_watermark_percent: float = 0
+    # Offload to remote_offload while free local DRAM is below this; 0 is off.
+    offload_low_watermark_percent: float = 0
+    offload_max_in_flight: int = 16
+    offload_backoff_ms: int = 5000
     nixl_listen_port: int | None = None
     startup_timeout_seconds: int | None = None
 

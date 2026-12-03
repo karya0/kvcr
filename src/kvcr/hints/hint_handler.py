@@ -159,7 +159,7 @@ class _IndependentHintHandler(_HintHandler):
         reports one combined outcome for all forwarded groups under the same
         action and message IDs.
         """
-        from ..backends.remote_ops import _FetchGroup, _KeysToFetch
+        from ..backends.remote_ops import _fetch_groups, _KeysToFetch
 
         hint = cast(_KVPrefetchHint | _KVInvalidateHint, hint)
         core = self._core
@@ -204,15 +204,7 @@ class _IndependentHintHandler(_HintHandler):
                     action_id=hint.action_id,
                     message_id=message_id,
                     move=hint.ACTION_TYPE == "kv.move",
-                    groups=tuple(
-                        _FetchGroup(
-                            keys=tuple(hashes_by_key),
-                            block_hashes=tuple(hashes_by_key.values()),
-                            key_layout=layout,
-                            sizes=sizes,
-                        )
-                        for (layout, sizes), hashes_by_key in groups.items()
-                    ),
+                    groups=_fetch_groups(groups),
                     source_control_endpoint=hint.destination_endpoint,
                 )
             )

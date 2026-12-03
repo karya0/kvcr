@@ -59,6 +59,21 @@ class _FetchGroup(msgspec.Struct, frozen=True):
     sizes: tuple[int, ...]
 
 
+def _fetch_groups(
+    groups: Mapping[tuple[tuple[str, ...], tuple[int, ...]], Mapping[BlockKey, int]],
+) -> tuple[_FetchGroup, ...]:
+    """Wire groups from resolve_hashes or resolve_keys output."""
+    return tuple(
+        _FetchGroup(
+            keys=tuple(hashes_by_key),
+            block_hashes=tuple(hashes_by_key.values()),
+            key_layout=layout,
+            sizes=sizes,
+        )
+        for (layout, sizes), hashes_by_key in groups.items()
+    )
+
+
 class _KeysToFetch(_PeerMessage, tag="keys_to_fetch"):
     """All resolved layout groups for one independent hint."""
 
@@ -598,6 +613,8 @@ class _SourceWriteOp(_RemoteOp):
     nvtx_state: _NvtxState | None = None
     # Pending move keys; unacknowledged keys are reopened at completion.
     moving: tuple[BlockKey, ...] = ()
+    # The move's keys when written; those no longer in moving were accepted.
+    marked: tuple[BlockKey, ...] = ()
     # None means copy; else the keys to evict by layout, set at source preparation.
     evictions: dict[tuple[str, ...], list[BlockKey]] | None = None
     # None uses caller cleanup; a tuple (even empty) is owned by progress.

@@ -31,7 +31,7 @@ from ..config import (
 )
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
-from ..policy import G3LRUPolicy, LRUPolicy
+from ..policy import G3LRUPolicy, LRUPolicy, RemoteG2LRUPolicy
 from ..types import (
     BlockKey,
     BlockMeta,
@@ -42,6 +42,7 @@ from ..types import (
     OpHandle,
     OpResult,
     PinHandle,
+    PlacementAction,
     PlacementDecision,
     QueryStatus,
     Reason,
@@ -205,6 +206,12 @@ class _KVCRCore:
             )
         if not 0 <= self.config.capacity_low_watermark_percent <= 100:
             raise ValueError("capacity_low_watermark_percent must be between 0 and 100")
+        if not 0 <= self.config.offload_low_watermark_percent <= 100:
+            raise ValueError("offload_low_watermark_percent must be between 0 and 100")
+        if self.config.offload_max_in_flight <= 0:
+            raise ValueError("offload_max_in_flight must be positive")
+        if self.config.offload_backoff_ms < 0:
+            raise ValueError("offload_backoff_ms must not be negative")
 
         self.nixl_agent_name = self.config.nixl_agent_name
         self._key_history_enabled = os.getenv(
@@ -234,22 +241,40 @@ class _KVCRCore:
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
         g3_config = backend_configs.g3
+        offload_config = backend_configs.remote_offload
+        if offload_config is not None:
+            own_endpoint = getattr(self.framework_control, "endpoint", None)
+            if local_dram_config is None or own_endpoint is None:
+                raise ValueError(
+                    "remote_offload requires local DRAM and a control endpoint"
+                )
+            if offload_config.endpoint == own_endpoint:
+                raise ValueError("remote_offload endpoint must not be this KVCR")
+        elif self.config.offload_low_watermark_percent:
+            raise ValueError("offload_low_watermark_percent requires remote_offload")
         policy = bindings.policy
         if policy is None:
-            policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
+            if g3_config is not None:
+                policy = G3LRUPolicy()
+            elif offload_config is not None:
+                policy = RemoteG2LRUPolicy()
+            else:
+                policy = LRUPolicy()
         configured_tiers = set()
+        allowed_moves = set()
         if local_dram_config is not None:
             configured_tiers.add(CacheTier.LOCAL_G2)
         if g3_config is not None:
             configured_tiers.add(CacheTier.G3)
+            allowed_moves.add((CacheTier.LOCAL_G2, CacheTier.G3))
+        if offload_config is not None:
+            configured_tiers.add(CacheTier.REMOTE_G2)
+            allowed_moves.add((CacheTier.LOCAL_G2, CacheTier.REMOTE_G2))
         missing_tiers = policy.required_tiers - configured_tiers
         if missing_tiers:
             names = ", ".join(sorted(tier.value for tier in missing_tiers))
             raise ValueError(f"{type(policy).__name__} requires configured {names}")
-        self._policy = _PolicyInvoker(
-            policy,
-            (((CacheTier.LOCAL_G2, CacheTier.G3),) if g3_config is not None else ()),
-        )
+        self._policy = _PolicyInvoker(policy, allowed_moves)
 
         # Common KVCR state tables.
         if g3_config is not None and local_dram_config is None:
@@ -341,6 +366,18 @@ class _KVCRCore:
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
+        self._offloader = None
+        if offload_config is not None and self.config.offload_low_watermark_percent:
+            from ..backends.remote_offload import _RemoteDramTarget
+            from .offload import _Offloader
+
+            self._offloader = _Offloader(
+                self,
+                _RemoteDramTarget(self, offload_config.endpoint),
+                low_watermark_percent=self.config.offload_low_watermark_percent,
+                max_in_flight=self.config.offload_max_in_flight,
+                backoff_ms=self.config.offload_backoff_ms,
+            )
         kvcr_regions = (
             {region.label: region for region in self._local_dram._pools.memory_regions}
             if self._local_dram is not None
@@ -470,7 +507,6 @@ class _KVCRCore:
     ]:
         """Find readable DRAM on the owner thread. The transfer claims it later."""
         source_index = self._local_dram._pools._source_state.index
-        groups: dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]] = {}
         failures: dict[int, str] = {}
         ready = defaultdict(dict)
         for block_hash in hashes:
@@ -490,12 +526,33 @@ class _KVCRCore:
             ):
                 reason = "not_found"
             failures[block_hash] = reason
-        for layout, keys in ready.items():
-            sizes = tuple(
-                self._block_sizes[label.partition(":")[0]] for label in layout
-            )
-            groups[layout, sizes] = keys
-        return groups, failures
+        return self._layout_groups(ready), failures
+
+    def resolve_keys(
+        self, keys: Collection[BlockKey]
+    ) -> dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]]:
+        """Group readable DRAM keys with their hashes, as resolve_hashes does.
+
+        The caller has checked that each key is in the source index and has a
+        u64 hash naming it alone.
+        """
+        source_index = self._local_dram._pools._source_state.index
+        ready = defaultdict(dict)
+        for key in keys:
+            block_hash = self._block_record_map[key].block_hash
+            ready[source_index[key].key_layout][key] = block_hash
+        return self._layout_groups(ready)
+
+    def _layout_groups(
+        self, ready: Mapping[tuple[str, ...], dict[BlockKey, int]]
+    ) -> dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]]:
+        return {
+            (
+                layout,
+                tuple(self._block_sizes[label.partition(":")[0]] for label in layout),
+            ): keys
+            for layout, keys in ready.items()
+        }
 
     def _has_complete_local(self, key: BlockKey) -> bool:
         record = self._block_record_map.get(key)
@@ -893,6 +950,8 @@ class _KVCRCore:
                     progress_items = self._local_dram.poll_main(progress_items)
                 self._remote_fw_dram.poll_main(progress_items)
                 self._drain_invalidation()
+                if self._offloader is not None:
+                    self._offloader.poll()
         self._independent_hint_handler.poll()
         completed = self._completion_queue
         self._completion_queue = []
@@ -949,6 +1008,9 @@ class _KVCRCore:
                 resources.update(self._local_dram._pools.telemetry_state())
             if self._g3 is not None:
                 resources.update(self._g3.telemetry_state())
+            if self._offloader is not None:
+                resources["offload_in_flight"] = self._offloader.in_flight
+                resources["offload_moved"] = self._offloader.moved
         for resource, value in resources.items():
             stats.set_gauge(STATE_METRIC, value, (resource,))
         self._stats = self._stats_factory() if self._stats_factory else None
@@ -1021,6 +1083,8 @@ class _KVCRCore:
                     )
 
         run(self._close_hint_handlers)
+        if self._offloader is not None:
+            run(self._offloader.close)
         # Native work has stopped; abandon pending removals without waiting.
         run(self._invalidation_handler.close)
         if self._g3 is not None:
@@ -1423,6 +1487,9 @@ class _KVCRCore:
     ) -> tuple[PlacementDecision, bool]:
         """Return the resolved decision and whether capacity is pending."""
         decision = self._policy.decide_eviction(meta, source)
+        if decision == (PlacementAction.MOVE_TO, CacheTier.REMOTE_G2):
+            # The offloader moves ahead of need; at eviction there is no wait.
+            return (PlacementAction.DROP, None), False
         if self._g3 is not None:
             return self._g3.resolve_eviction(meta, source, decision, deadline)
         return decision, False

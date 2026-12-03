@@ -3,7 +3,7 @@
 """Caller-owned source acquisition and framework pin lifetime for remote writes."""
 
 import logging
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -84,6 +84,10 @@ class _RemoteSources:
         # Pins retained while their source operations execute.
         self._fw_pins_by_op: dict[_OpId, set[PinHandle]] = {}
         self._releasing_framework_pins: set[PinHandle] = set()
+        # Owner-thread observer of finished moves: (marked keys, keys kept).
+        self.move_finished: (
+            Callable[[tuple[BlockKey, ...], tuple[BlockKey, ...]], None] | None
+        ) = None
 
     def retry_releases(self) -> None:
         self._release_framework_pins(tuple(self._releasing_framework_pins))
@@ -103,6 +107,8 @@ class _RemoteSources:
             # KVCR-owned contents stay claimed until native quiescence.
             pins = self._fw_pins_by_op.pop(item.op_id, None)
             if item.state is _SourceWriteState.FINISHED:
+                if item.marked and self.move_finished is not None:
+                    self.move_finished(item.marked, item.moving)
                 if item.moving:
                     self._kvcr._invalidation_handler.reopen(item.moving)
                 self._kvcr._remove_block_dependencies(item)
@@ -340,6 +346,7 @@ class _RemoteSources:
             src_descriptors=tuple(selected_sources),
             completed_indices=tuple(completed_indices),
             moving=source_pin.moving,
+            marked=source_pin.moving,
             evictions=evictions if source_pin.evict_on_finish else None,
             failure_reason=failure_reason,
             unserved=unserved,

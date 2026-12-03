@@ -46,7 +46,11 @@ class KVCachePolicy:
         meta: BlockMeta,
         source: CacheTier,
     ) -> PlacementDecision:
-        """Choose placement after KVCR selects an eviction candidate."""
+        """Choose placement after KVCR selects an eviction candidate.
+
+        With an offload target configured, KVCR also calls this ahead of need,
+        to ask whether a low-score block should move to that target now.
+        """
         raise NotImplementedError
 
     # Optional lifecycle hooks for policies that keep state.
@@ -153,4 +157,23 @@ class G3LRUPolicy(LRUPolicy):
     ) -> PlacementDecision:
         if source is CacheTier.LOCAL_G2:
             return (PlacementAction.MOVE_TO, CacheTier.G3)
+        return super().decide_eviction(meta, source)
+
+
+class RemoteG2LRUPolicy(LRUPolicy):
+    """Built-in LRU policy that offloads local DRAM to a configured remote KVCR.
+
+    The offloader moves low-score blocks ahead of need; a block still local
+    when the allocator needs its slot is dropped.
+    """
+
+    required_tiers = LRUPolicy.required_tiers | {CacheTier.REMOTE_G2}
+
+    def decide_eviction(
+        self,
+        meta: BlockMeta,
+        source: CacheTier,
+    ) -> PlacementDecision:
+        if source is CacheTier.LOCAL_G2:
+            return (PlacementAction.MOVE_TO, CacheTier.REMOTE_G2)
         return super().decide_eviction(meta, source)
