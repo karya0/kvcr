@@ -366,6 +366,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "control_port": 5555,
         "version": 1,
         "incarnation": hold._incarnation,
+        "control_advertise_host": None,
     }
     grant_wire = msgspec.to_builtins(grant)
     assert grant_wire["dead_incarnations"] == ("dead-primary",)
