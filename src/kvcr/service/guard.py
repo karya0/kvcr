@@ -87,6 +87,7 @@ class _JsonlInventorySink:
         self.dropped = 0
         self._reported_dropped = 0
         self.lost_at_close = 0
+        self._in_flight = 0
         self.failed = 0
         self._thread = threading.Thread(
             target=self._run, name=f"kvcr-inventory-sink-{guard_index}", daemon=True
@@ -107,26 +108,27 @@ class _JsonlInventorySink:
         self._stop.set()
         self._thread.join(timeout=1.0)
         if self._thread.is_alive() or not self._queue.empty():
-            self.lost_at_close = self._queue.qsize()
+            self.lost_at_close = self._queue.qsize() + self._in_flight
             logger.warning(
                 "KVCR Guard inventory sink closed with %d events unwritten",
                 self.lost_at_close,
             )
 
-    def _log(self, message: str, *args: object) -> None:
+    def _log(self, message: str, *args: object) -> bool:
         # Writer thread only: _last_log needs no lock.
         now = time.monotonic()
-        if now - self._last_log >= _SINK_LOG_INTERVAL_SECONDS:
-            self._last_log = now
-            logger.warning(message, *args)
+        if now - self._last_log < _SINK_LOG_INTERVAL_SECONDS:
+            return False
+        self._last_log = now
+        logger.warning(message, *args)
+        return True
 
     def _report_drops(self) -> None:
         dropped = self.dropped
-        if dropped > self._reported_dropped:
+        if dropped > self._reported_dropped and self._log(
+            "KVCR Guard inventory sink queue full; dropped %d events", dropped
+        ):
             self._reported_dropped = dropped
-            self._log(
-                "KVCR Guard inventory sink queue full; dropped %d events", dropped
-            )
 
     def _run(self) -> None:
         file = None
@@ -145,16 +147,20 @@ class _JsonlInventorySink:
                     if self._stop.is_set():
                         return
                     continue
-                self._report_drops()
-                if file is None:
-                    self.failed += 1
-                    continue
+                self._in_flight = 1
                 try:
-                    file.write(self._line(event) + "\n")
-                    file.flush()
-                except Exception as error:  # noqa: BLE001 - keep draining
-                    self.failed += 1
-                    self._log("KVCR Guard inventory sink write failed: %s", error)
+                    self._report_drops()
+                    if file is None:
+                        self.failed += 1
+                        continue
+                    try:
+                        file.write(self._line(event) + "\n")
+                        file.flush()
+                    except Exception as error:  # noqa: BLE001 - keep draining
+                        self.failed += 1
+                        self._log("KVCR Guard inventory sink write failed: %s", error)
+                finally:
+                    self._in_flight = 0
         finally:
             if file is not None:
                 file.close()
