@@ -574,6 +574,27 @@ def test_start_write_after_abandonment_moves_nothing(pairs, monkeypatch):
     assert remote.moved_to == {} and remote.poll() == []
 
 
+# F1 (P2): a Guard that does not echo move_id cannot skip admission.
+def test_echo_less_guard_move_write_moves_nothing(pairs, monkeypatch):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    held = _hold_moves(monkeypatch, source)
+    key = _key(1)
+    assert _start(core, remote, [key], 6.0) == [key]
+    _wait_until(lambda: held)
+    request = msgspec.msgpack.decode(held[0], type=_KeysToFetch)
+    request.move_id = None  # the Guard never sees, so never echoes, an id
+    source.agent.state = "DONE"
+    target.control.incoming.append(msgspec.msgpack.encode(request))
+    pair.until(lambda: pair.idle() and _start_writes_for(target, key))
+    assert source.kvcr.query([key]) == [_HIT]
+    assert source.removed() == set()
+    assert remote.moved_to == {} and remote.poll() == []
+
+
 # F1: started moves keep counting against the bound until they finish.
 def test_stalled_guard_bound_stops_new_starts():
     worker = _Worker(slots=8, watermark=0, max_in_flight=2)

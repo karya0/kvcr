@@ -513,7 +513,12 @@ class _RemoteSources:
             if busy:
                 op.excluded.update(busy)
                 op.keys = op.keys.difference(busy)
-        if op.move_id is not None:
+        if op.move_id is None and op.move and self.admit_move is not None:
+            # An offloading source takes no uncorrelated move: a Guard that does
+            # not echo move_id (or answers after abandonment) must not skip admission.
+            op.excluded.update(op.keys)
+            op.keys = frozenset()
+        elif op.move_id is not None:
             # An offload batch moves only the keys its source still admits.
             admit = self.admit_move
             admitted = set() if admit is None else admit(op.move_id, op.keys)
