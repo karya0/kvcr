@@ -86,6 +86,7 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        inventory_sink_path: str | None = None,
     ) -> None:
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
@@ -120,6 +121,7 @@ class _PoolRegistry:
                         refusing=self._refusing.is_set,
                         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
                         startup_timeout_seconds=startup_timeout_seconds,
+                        inventory_sink_path=inventory_sink_path,
                     )
                 except BaseException:
                     # Nothing has recorded this pool group yet, so the sweep
@@ -539,6 +541,7 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        inventory_sink_path: str | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -563,6 +566,7 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            inventory_sink_path,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -749,6 +753,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Guard core preparation and startup budget (default: %(default)s s)",
     )
     parser.add_argument(
+        "--inventory-sink-path",
+        help="test aid: append each Guard inventory event to this file as a JSON "
+        "line (keys and bytes hashes as hex)",
+    )
+    parser.add_argument(
         "--disable-hugepages",
         action="store_true",
         help="never place pools on hugetlbfs",
@@ -834,6 +843,7 @@ def main() -> None:
                         else None
                     ),
                     startup_timeout_seconds=args.startup_timeout_seconds,
+                    inventory_sink_path=args.inventory_sink_path,
                 )
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
                 logger.info(

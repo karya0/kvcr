@@ -178,6 +178,9 @@ class InventoryEvent(msgspec.Struct, frozen=True):
     keys: tuple[BlockKey, ...]
     tier: CacheTier
     removed: bool
+    # Router hashes aligned with keys, None where unknown; None when no key has
+    # one. Changes a stated KVCR design; upstream agreement needed.
+    block_hashes: tuple[int | bytes | None, ...] | None = None
 
 
 class BlockMeta(msgspec.Struct, frozen=True):
