@@ -28,7 +28,7 @@ from kvcr.backends.local_dram_pools import _LocalDramState
 from kvcr.backends.remote_ops import _WriteProbe
 from kvcr.config import LocalDramOptions
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
-from kvcr.runtime.core import _BlockRecord
+from kvcr.runtime.core import _BlockRecord, _KVCRCore
 from kvcr.runtime.progress import _KVCRProgress
 from kvcr.service import guard as guard_module
 from kvcr.service.guard import (
@@ -792,15 +792,37 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
     monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 4)
     path = tmp_path / "inventory.jsonl"
     sink = guard_module._JsonlInventorySink(str(path), 0)
-    event = InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False)
+    caller = threading.get_ident()
+    caller_records = []
+
+    class _CallerLogs(logging.Handler):
+        def emit(self, record):
+            if record.thread == caller:
+                caller_records.append(record)
+
+    handler = _CallerLogs()
+    guard_module.logger.addHandler(handler)
+    core = SimpleNamespace(
+        _inventory_sink_callback=sink,
+        _block_record_map={},
+        _source_index_enabled=False,
+        _key_history_enabled=False,
+    )
     started = time.monotonic()
-    for _ in range(10):
-        sink(event)
+    try:
+        for _ in range(10):
+            assert _KVCRCore._publish_inventory(
+                core, (BlockKey(b"\x01"),), CacheTier.LOCAL_G2, removed=False
+            )
+    finally:
+        guard_module.logger.removeHandler(handler)
     assert time.monotonic() - started < 1.0
     assert sink.dropped == 6
-    assert any("queue full" in message for message in caplog.messages)
+    assert caller_records == []
     release.set()
+    _wait_until(lambda: any("queue full" in m for m in caplog.messages))
     sink.close()
+    assert sink.lost_at_close == 0
     assert len(path.read_text().splitlines()) == 4
 
 
