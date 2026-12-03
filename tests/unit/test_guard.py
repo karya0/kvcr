@@ -47,7 +47,7 @@ from kvcr.service.recovery_journal import (
     _RecoveryBlock,
     _RecoveryMirror,
 )
-from kvcr.types import BlockKey, RegionDescriptor
+from kvcr.types import BlockKey, CacheTier, InventoryEvent, RegionDescriptor
 
 _TEST_SPEC = KVCRPoolSpec(
     pool_id="pool_0",
@@ -723,6 +723,42 @@ def test_claim_preparation_failure_closes_transport(monkeypatch) -> None:
     assert guard._serving is False
     # The service's budget reaches the Guard core; the default stays None.
     assert guard_module._KVCRCore.call_args.args[0].startup_timeout_seconds == 600
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_configured_inventory_sink_appends_json_lines(
+    monkeypatch, tmp_path, configured
+) -> None:
+    core = Mock(_block_record_map={})
+    monkeypatch.setattr("kvcr.service.guard._KVCRCore", Mock(return_value=core))
+    path = tmp_path / "inventory.jsonl"
+    guard = _configurable_guard(inventory_sink_path=str(path) if configured else None)
+    guard._recovery.attachment = _fake_attachment()
+    guard._recovery._journal = _Journal()
+    core._progress.prepare.side_effect = RuntimeError("stop after core init")
+    with pytest.raises(RuntimeError, match="stop after core init"):
+        guard._adopt(Mock(), _tier(16))
+    sink = guard_module._KVCRCore.call_args.args[1].inventory_sink
+    if not configured:
+        assert sink is None
+        return
+    keys = (BlockKey(b"\x01"), BlockKey(b"\x02"), BlockKey(b"\x03"))
+    sink(InventoryEvent(keys, CacheTier.LOCAL_G2, False, (7, b"\xab", None)))
+    sink(InventoryEvent(keys[:1], CacheTier.LOCAL_G2, True))
+    lines = [msgspec.json.decode(line) for line in path.read_text().splitlines()]
+    assert lines == [
+        {
+            "keys": ["01", "02", "03"],
+            "tier": "DRAM",
+            "removed": False,
+            "block_hashes": [7, "ab", None],
+        },
+        {"keys": ["01"], "tier": "DRAM", "removed": True, "block_hashes": None},
+    ]
+    # A sink that cannot write logs and returns; it never raises into the core.
+    path.unlink()
+    path.mkdir()
+    sink(InventoryEvent(keys[:1], CacheTier.LOCAL_G2, False))
 
 
 @pytest.mark.parametrize(

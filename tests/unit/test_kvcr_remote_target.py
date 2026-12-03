@@ -266,7 +266,7 @@ def test_remote_fetch_uses_local_then_framework_sources(action_type) -> None:
     assert [(meta.block_key, source) for meta, source in policy.ingested] == [
         (key, CacheTier.REMOTE_G2) for key in keys
     ]
-    assert events == [InventoryEvent(keys, CacheTier.LOCAL_G2, False)]
+    assert events == [InventoryEvent(keys, CacheTier.LOCAL_G2, False, (123, 123))]
     assert all(
         success
         for _, success in target.release(
@@ -458,7 +458,9 @@ def test_remote_fetch_timeout_preserves_committed_local_piece(peer, queued_succe
     result = dict(_poll_until(target, bool))[cached][key]
     assert result.success and primary.raw[:16] == b"a" * 16
     assert events == (
-        [InventoryEvent((key,), CacheTier.LOCAL_G2, False)] if queued_success else []
+        [InventoryEvent((key,), CacheTier.LOCAL_G2, False, (123,))]
+        if queued_success
+        else []
     )
     if not queued_success:
         agent.notifs["source"] = [
@@ -468,7 +470,7 @@ def test_remote_fetch_timeout_preserves_committed_local_piece(peer, queued_succe
         retry = target.deposit({key: refs[1:]})
         assert dict(_poll_until(target, bool))[retry][key].success
     assert local[:32] == primary.raw
-    assert events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]
+    assert events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False, (123,))]
 
 
 def test_remote_failure_preserves_a_claimed_fetch_result(peer):
@@ -606,7 +608,7 @@ def test_remote_staging_commits_available_keys(monkeypatch, caplog) -> None:
         (QueryStatus.MISS, None),
         (QueryStatus.MISS, None),
     ]
-    assert events == [InventoryEvent(available, CacheTier.LOCAL_G2, False)]
+    assert events == [InventoryEvent(available, CacheTier.LOCAL_G2, False, (123, 123))]
     (fetched,) = [
         r for r in _key_history(caplog) if r["event"] == "remote_fetch_completed"
     ]
@@ -2578,3 +2580,35 @@ def test_invalidation_preserves_an_already_admitted_remote_fetch(pair):
     assert target.kvcr.release((result.release_handle,)) == [
         (result.release_handle, True)
     ]
+
+
+def test_inventory_events_carry_router_hashes_through_eviction():
+    keys = tuple(BlockKey(f"h{index}".encode()) for index in range(3))
+    hashes = dict(zip(keys, (11, b"\x16", 33), strict=True))
+    peer = _Peer("target", key_adapter=SimpleNamespace(encode_to_router=hashes.get))
+    peer.now = 1.0
+    peer.deposit(keys[0])
+    # U1: a deposit's stored event carries the router hash.
+    assert peer.events == [InventoryEvent((keys[0],), CacheTier.LOCAL_G2, False, (11,))]
+    peer.now = 2.0
+    peer.deposit(keys[1], 1)
+    peer.now = 3.0
+    peer.deposit(keys[2])
+    # U2: two slots, so the third deposit evicts the LRU victim; the removed
+    # event keeps the hash its index entry is cleared of.
+    assert peer.events[1:] == [
+        InventoryEvent((keys[1],), CacheTier.LOCAL_G2, False, (b"\x16",)),
+        InventoryEvent((keys[0],), CacheTier.LOCAL_G2, True, (11,)),
+        InventoryEvent((keys[2],), CacheTier.LOCAL_G2, False, (33,)),
+    ]
+    # U3: the victim's hash no longer resolves.
+    assert peer.kvcr._core.resolve_hashes((11,)) == ({}, {11: "not_found"})
+
+
+def test_inventory_events_without_router_hashes_have_none():
+    # U4: no key adapter and no named source, so no key has a hash.
+    peer = _Peer("target")
+    key = BlockKey(b"unhashed")
+    peer.deposit(key)
+    assert peer.events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]
+    assert peer.events[0].block_hashes is None

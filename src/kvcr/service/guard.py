@@ -5,6 +5,7 @@
 import concurrent.futures
 import enum
 import errno
+import json
 import logging
 import os
 import queue
@@ -28,7 +29,7 @@ from ..config import (
 )
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
-from ..types import BlockKey, PoolBlockLayouts
+from ..types import BlockKey, InventoryEvent, PoolBlockLayouts
 from .memory import (
     KVCRPoolAttachment,
     KVCRPoolSpec,
@@ -62,6 +63,33 @@ _RECOVERY_CAPACITY_ERRORS = (errno.ENOSPC, errno.EDQUOT, errno.ENOMEM)
 # Lease identity is the pidfd object itself: a release acts only on THIS
 # object, so nothing stale (reused pid, retried release) can touch a newer lease.
 _Lease = PidfdLiveness
+
+
+def _jsonl_inventory_sink(path: str) -> Callable[[InventoryEvent], None]:
+    """Append each event as one JSON line (keys and bytes hashes as hex).
+
+    A test aid: runs inline in the core, so it never raises into it.
+    """
+
+    def sink(event: InventoryEvent) -> None:
+        try:
+            hashes = event.block_hashes
+            line = json.dumps(
+                {
+                    "keys": [key.hex() for key in event.keys],
+                    "tier": event.tier.value,
+                    "removed": event.removed,
+                    "block_hashes": None
+                    if hashes is None
+                    else [h.hex() if isinstance(h, bytes) else h for h in hashes],
+                }
+            )
+            with open(path, "a", encoding="utf-8") as file:
+                file.write(line + "\n")
+        except Exception:
+            logger.warning("KVCR Guard inventory sink failed: %s", path, exc_info=True)
+
+    return sink
 
 
 class _PoolLease:
@@ -387,6 +415,7 @@ class _Guard:
         refusing: Callable[[], bool] = lambda: False,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        inventory_sink_path: str | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -429,6 +458,9 @@ class _Guard:
         self._last_heartbeat: float | None = None
         self._heartbeat_timeout = heartbeat_timeout_seconds
         self._startup_timeout = startup_timeout_seconds
+        self._inventory_sink = None
+        if inventory_sink_path is not None:
+            self._inventory_sink = _jsonl_inventory_sink(inventory_sink_path)
         # Identity of the lease whose fencing failure has been logged: the actor
         # retries every millisecond, and one warning per lease is enough.
         self._fence_failed: object | None = None
@@ -1080,7 +1112,9 @@ class _Guard:
                 nixl_listen_port=0,
                 startup_timeout_seconds=self._startup_timeout,
             ),
-            KVCRBindings(framework_control=self._control),
+            KVCRBindings(
+                framework_control=self._control, inventory_sink=self._inventory_sink
+            ),
             KVCRBackendConfigs(
                 local_dram=dram,
                 g3=None,
