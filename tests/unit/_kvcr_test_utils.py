@@ -24,6 +24,7 @@ from kvcr.config import (
     KVCRConfig,
     LocalDramOptions,
     RemoteFWDramOptions,
+    RemoteOffloadOptions,
 )
 from kvcr.hints.hint_types import KvHintsEnvelope as _HintEnvelope
 from kvcr.hints.hint_types import _HintAction
@@ -593,6 +594,7 @@ def _new_kvcr(
     capacity_needed_callback=None,
     policy=None,
     on_resilience_event=None,
+    remote_offload: RemoteOffloadOptions | None = None,
 ) -> KVCR:
     config = msgspec.structs.replace(
         config
@@ -632,6 +634,7 @@ def _new_kvcr(
                 local_dram=local_dram,
                 g3=g3,
                 remote_fw_dram=remote_options or RemoteFWDramOptions(),
+                remote_offload=remote_offload,
             ),
         )
     if control is not None:

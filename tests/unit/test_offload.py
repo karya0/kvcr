@@ -1,0 +1,378 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Proactive offload of local DRAM to a remote KVCR (option C)."""
+
+import ctypes
+
+import msgspec
+import pytest
+from _kvcr_test_utils import (
+    FakeBytesControl,
+    FakeNixlAgent,
+    FakePrimaryPinning,
+    _buffer_region,
+    _decode_control_message,
+    _new_kvcr,
+    _poll_until,
+    _wait_until,
+)
+from test_kvcr_remote_target import _CopyingWriteAgent, _Pair, _Peer
+
+from kvcr.backends.remote_offload import _RemoteDramTarget
+from kvcr.backends.remote_ops import _fetch_groups, _KeysToFetch
+from kvcr.config import KVCRConfig, LocalDramOptions, RemoteOffloadOptions
+from kvcr.policy import RemoteG2LRUPolicy
+from kvcr.types import BlockKey, CacheTier, PlacementAction, QueryStatus
+
+GUARD = "tcp://target:1"
+_HIT = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+_MISS = (QueryStatus.MISS, None)
+
+
+def _key(index: int) -> BlockKey:
+    return BlockKey(index.to_bytes(8, "big"))
+
+
+class _PrefixAdapter:
+    def encode_to_router(self, key):
+        return int.from_bytes(key[:8], "big")
+
+
+class _ScoredPolicy(RemoteG2LRUPolicy):
+    """Scores by key index; DROP routes a key away from the remote tier."""
+
+    def __init__(self, scores, drop=()):
+        self.scores, self.drop = scores, set(drop)
+
+    def eviction_score(self, meta, source):
+        return float(self.scores[int.from_bytes(meta.block_key[:8], "big")])
+
+    def decide_eviction(self, meta, source):
+        if int.from_bytes(meta.block_key[:8], "big") in self.drop:
+            return (PlacementAction.DROP, None)
+        return super().decide_eviction(meta, source)
+
+
+class _FakeTarget:
+    tier = CacheTier.REMOTE_G2
+
+    def __init__(self):
+        self.started: list[list[BlockKey]] = []
+        self.outcomes: list[tuple[BlockKey, bool]] = []
+        self.closed = False
+
+    def admits(self, key, record):
+        return True
+
+    def start(self, keys, deadline):
+        self.started.append(list(keys))
+        return keys
+
+    def poll(self):
+        outcomes, self.outcomes = self.outcomes, []
+        return outcomes
+
+    def close(self):
+        self.closed = True
+
+
+class _Worker(_Peer):
+    """A _Peer that offloads to GUARD, with room for ``slots`` blocks and a
+    framework buffer of twice that, block i filled with byte i."""
+
+    def __init__(
+        self,
+        name="source",
+        slots=4,
+        *,
+        watermark=50,
+        max_in_flight=16,
+        backoff_ms=1000,
+        policy=None,
+        key_adapter=None,
+    ):
+        self.name = name
+        self.primary = ctypes.create_string_buffer(
+            b"".join(bytes([i]) * 16 for i in range(2 * slots)), 32 * slots
+        )
+        self.local = ctypes.create_string_buffer(16 * slots)
+        self.agent = _CopyingWriteAgent(metadata=name.encode())
+        self.control = FakeBytesControl(f"tcp://{name}:1", answers=False)
+        self.events, self.results = [], {}
+        self.kvcr = _new_kvcr(
+            self.agent,
+            FakePrimaryPinning(),
+            self.control,
+            KVCRConfig(
+                nixl_agent_name=name,
+                pool_layouts=[("", 16)],
+                offload_low_watermark_percent=watermark,
+                offload_max_in_flight=max_in_flight,
+                offload_backoff_ms=backoff_ms,
+            ),
+            name=name,
+            key_adapter=key_adapter or _PrefixAdapter(),
+            framework_regions=[_buffer_region(self.primary, 16)],
+            local_dram=LocalDramOptions(
+                [("", ctypes.addressof(self.local), len(self.local))]
+            ),
+            inventory_sink=self.events.append,
+            policy=policy,
+            remote_offload=RemoteOffloadOptions(GUARD),
+        )
+        self.now = 0.0
+        self.kvcr._core._clock = lambda: self.now
+
+    def store(self, indices):
+        self.agent.state = "DONE"
+        handle = self.kvcr.deposit({_key(i): [self.ref(i)] for i in indices})
+        results = dict(_poll_until(self.kvcr, lambda done: handle in dict(done)))
+        self.agent.state = "PROC"
+        assert all(result.success for result in results[handle].values())
+
+    def fake_target(self) -> _FakeTarget:
+        fake = _FakeTarget()
+        self.kvcr._core._offloader._target = fake
+        return fake
+
+    def removed(self) -> set[BlockKey]:
+        return {key for event in self.events if event.removed for key in event.keys}
+
+
+class _OffloadPair(_Pair):
+    def __init__(self, **options):
+        self.source = _Worker("source", **options)
+        self.target = _Peer("target", slots=4)
+        self.offsets = [[0, 0], [0, 0]]
+        self.delivered = set()
+
+
+@pytest.fixture
+def pairs():
+    made = []
+
+    def make(**options):
+        made.append(_OffloadPair(**options))
+        return made[-1]
+
+    yield make
+    for pair in made:
+        pair.source.agent.state = pair.target.agent.state = "DONE"
+        pair.until(pair.idle)
+
+
+# U1
+def test_offload_starts_lowest_scores_only_below_the_watermark():
+    scores = {0: 5, 1: 3, 2: 1, 3: 4, 4: 0, 5: 2, 6: 6, 7: 7}
+    worker = _Worker(slots=8, max_in_flight=2, policy=_ScoredPolicy(scores, drop={2}))
+    fake = worker.fake_target()
+    worker.store([0, 1, 2])  # 5 free of 8: at or above the 4-slot watermark
+    worker.kvcr.poll_completed()
+    assert fake.started == []
+    worker.store([3, 4, 5, 6, 7])
+    for _ in range(3):
+        worker.kvcr.poll_completed()
+    # Lowest scores first, key 2 routed to DROP, at most N in one batch.
+    assert fake.started == [[_key(4), _key(5)]]
+    assert worker.kvcr._core._offloader.in_flight == 2
+
+
+# U2
+def test_in_flight_is_bounded_and_the_allocator_can_still_drop():
+    worker = _Worker(slots=4, max_in_flight=2)
+    fake = worker.fake_target()
+    worker.store([0, 1, 2, 3])
+    for _ in range(3):
+        worker.kvcr.poll_completed()
+    assert fake.started == [[_key(0), _key(1)]]
+    offloader = worker.kvcr._core._offloader
+    assert offloader.in_flight == 2
+    # The allocator drops in-flight key 0; its entry closes and one more starts,
+    # never re-picking key 1.
+    worker.store([4])
+    assert worker.kvcr.query([_key(0)]) == [_MISS]
+    assert _key(0) in worker.removed()
+    assert fake.started == [[_key(0), _key(1)], [_key(2)]]
+    assert offloader.in_flight == 2
+
+
+# U3
+def test_expired_batch_backs_off_then_resumes():
+    worker = _Worker(slots=4, max_in_flight=2, backoff_ms=1000)
+    fake = worker.fake_target()
+    worker.store([0, 1, 2, 3])
+    assert len(fake.started) == 1
+    offloader = worker.kvcr._core._offloader
+    # Deadline is abandon + operation timeout (5 s + 1 s by default).
+    worker.now = 6.0
+    worker.kvcr.poll_completed()
+    assert offloader.in_flight == 0 and len(fake.started) == 1
+    worker.now = 6.5
+    worker.kvcr.poll_completed()
+    assert len(fake.started) == 1
+    worker.now = 7.0
+    worker.kvcr.poll_completed()
+    assert fake.started[1:] == [[_key(0), _key(1)]]
+    # A reported failure does not pause; it only delays that key.
+    fake.outcomes = [(_key(0), False), (_key(1), False)]
+    worker.kvcr.poll_completed()
+    assert offloader.moved == 0
+    assert fake.started[2:] == [[_key(2), _key(3)]]
+
+
+# U4
+def test_remote_policy_drops_at_eviction_without_waiting():
+    worker = _Worker(slots=2, watermark=0)
+    core = worker.kvcr._core
+    assert core._offloader is None
+    worker.store([0, 1])
+    meta = core._block_meta(_key(0), core._block_record_map[_key(0)], 16)
+    assert core._policy.decide_eviction(meta, CacheTier.LOCAL_G2) == (
+        PlacementAction.MOVE_TO,
+        CacheTier.REMOTE_G2,
+    )
+    assert core._decide_eviction(meta, CacheTier.LOCAL_G2, 1.0) == (
+        (PlacementAction.DROP, None),
+        False,
+    )
+    worker.store([2])  # completes in one poll: no pending capacity eviction
+    assert core._local_dram._pools._capacity_eviction_key is None
+    assert worker.kvcr.query([_key(0), _key(2)]) == [_MISS, _HIT]
+    assert worker.removed() == {_key(0)}
+
+
+# U5
+def test_remote_target_sends_one_move_built_from_keys():
+    hashes = {1: 1, 2: b"bytes-hash", 3: -5, 4: 7, 5: 7, 6: 6}
+
+    class Adapter:
+        def encode_to_router(self, key):
+            return hashes[int.from_bytes(key[:8], "big")]
+
+    worker = _Worker(slots=8, watermark=0, key_adapter=Adapter())
+    worker.store([1, 2, 3, 4, 5, 6])
+    core = worker.kvcr._core
+    target = _RemoteDramTarget(core, GUARD)
+    with core._state_lock:
+        admitted = [
+            index
+            for index in hashes
+            if target.admits(_key(index), core._block_record_map[_key(index)])
+        ]
+        # Not an int, negative, or shared by two keys (C3): not admitted.
+        assert admitted == [1, 6]
+        assert target.start([_key(1), _key(6)], 1.0) == [_key(1), _key(6)]
+        expected = _fetch_groups(core.resolve_keys([_key(1), _key(6)]))
+        assert expected == _fetch_groups(core.resolve_hashes([1, 6])[0])
+
+    def moves():
+        return [
+            (endpoint, raw)
+            for endpoint, raw in worker.control.sent
+            if _decode_control_message(raw)["type"] == "keys_to_fetch"
+        ]
+
+    _wait_until(lambda: moves())
+    [(endpoint, raw)] = moves()
+    message = msgspec.msgpack.decode(raw, type=_KeysToFetch)
+    assert endpoint == GUARD and message.move and message.action_id is None
+    assert message.groups == expected
+    assert message.sender_control_endpoint == worker.control.endpoint
+    assert message.sender_incarnation
+
+
+# U6
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "no_ack"])
+def test_remote_target_moves_only_after_write_accepted(pairs, monkeypatch, accepted):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([3])
+    core = source.kvcr._core
+    key = _key(3)
+    remote = _RemoteDramTarget(core, GUARD)
+    held, send = [], target.control.send
+
+    def hold_ack(endpoint, raw):
+        if _decode_control_message(raw)["type"] == "write_accepted":
+            held.append(raw)
+            return True
+        return send(endpoint, raw)
+
+    if not accepted:
+        monkeypatch.setattr(target.control, "send", hold_ack)
+    with core._state_lock:
+        assert remote.admits(key, core._block_record_map[key])
+        remote.start([key], 0.0)
+    source.agent.state = "DONE"
+    if not accepted:
+        pair.until(lambda: held)
+        source.now = 100.0  # past the write's WAITING_ACK deadline
+    pair.until(lambda: remote._outcomes and pair.idle())
+    assert remote.poll() == [(key, accepted)]
+    if accepted:
+        assert key not in core._block_record_map
+        assert source.removed() == {key}
+        assert target.kvcr.query([key]) == [_HIT]
+        assert bytes([3]) * 16 in bytes(target.local)
+    else:
+        assert source.kvcr.query([key]) == [_HIT]  # reopened
+        assert source.removed() == set()
+
+
+# U1 and U6 through the real target: the watermark starts a real move.
+def test_offloader_moves_a_block_to_a_remote_kvcr(pairs):
+    pair = pairs(slots=4, watermark=50)
+    source, target = pair.source, pair.target
+    source.store([0, 1, 2])  # 1 free of 4, below the 2-slot watermark
+    offloader = source.kvcr._core._offloader
+    assert offloader.in_flight == 1
+    source.agent.state = "DONE"
+    pair.until(lambda: offloader.moved == 1 and pair.idle())
+    assert offloader.in_flight == 0
+    assert source.kvcr.query([_key(i) for i in range(3)]) == [_MISS, _HIT, _HIT]
+    assert source.removed() == {_key(0)}
+    assert target.kvcr.query([_key(0)]) == [_HIT]
+    # Two free slots meet the watermark: nothing else starts.
+    pair.until(pair.idle)
+    assert offloader.in_flight == 0
+
+
+# U7
+def test_offload_off_leaves_poll_unchanged(monkeypatch):
+    worker = _Worker(slots=2, watermark=0)
+    core = worker.kvcr._core
+    assert core._offloader is None
+    assert core._remote_fw_dram._sources.move_finished is None
+    worker.store([0, 1, 2])
+    assert not any(
+        _decode_control_message(raw)["type"] == "keys_to_fetch"
+        for _, raw in worker.control.sent
+    )
+
+
+def test_offload_config_is_validated():
+    def build(config_changes, *, control=True, offload=GUARD):
+        local = ctypes.create_string_buffer(64)
+        _new_kvcr(
+            FakeNixlAgent(),
+            FakePrimaryPinning(),
+            FakeBytesControl("tcp://worker:1") if control else None,
+            msgspec.structs.replace(
+                KVCRConfig(nixl_agent_name="worker", pool_layouts=[("", 16)]),
+                **config_changes,
+            ),
+            name="worker",
+            local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
+            remote_offload=None if offload is None else RemoteOffloadOptions(offload),
+        )
+
+    with pytest.raises(ValueError, match="requires remote_offload"):
+        build({"offload_low_watermark_percent": 10}, offload=None)
+    with pytest.raises(ValueError, match="must not be this KVCR"):
+        build({}, offload="tcp://worker:1")
+    with pytest.raises(ValueError, match="control endpoint"):
+        build({}, control=False)
+    with pytest.raises(ValueError, match="offload_max_in_flight"):
+        build({"offload_max_in_flight": 0})
+    with pytest.raises(ValueError, match="between 0 and 100"):
+        build({"offload_low_watermark_percent": 101})
