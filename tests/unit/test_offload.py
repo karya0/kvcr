@@ -689,6 +689,7 @@ def test_excluded_router_move_consent_admits_no_echo_less_write(pairs, monkeypat
     source, target = pair.source, pair.target
     source.store([1])
     key = _key(1)
+    _RemoteDramTarget(source.kvcr._core, GUARD)  # installs the admit_move gate
     held = _hold_moves(monkeypatch, source)
     _router_move(source, target.control.endpoint)
     _wait_until(lambda: held)

@@ -526,7 +526,14 @@ class _RemoteSources:
             # An offloading source takes an uncorrelated move only for keys its
             # own router kv.move asked for: a Guard that does not echo move_id
             # (or answers after abandonment) must not skip admission.
-            op.excluded.update(op.keys.difference(asked))
+            unasked = op.keys.difference(asked)
+            if unasked:
+                logger.debug(
+                    "KVCR_EVENT move_excluded_no_router_consent op=%s keys=%d",
+                    op.op_id,
+                    len(unasked),
+                )
+            op.excluded.update(unasked)
             op.keys = op.keys.intersection(asked)
         elif op.move_id is not None:
             # An offload batch moves only the keys its source still admits.
