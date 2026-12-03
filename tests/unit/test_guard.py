@@ -845,7 +845,8 @@ def test_inventory_sink_counts_the_in_flight_event_as_lost(
     class _StalledFile:
         def write(self, _text):
             in_write.set()
-            release.wait(10)
+            # No timeout: only the test releases the writer.
+            release.wait()
 
         def flush(self):
             pass
@@ -859,11 +860,17 @@ def test_inventory_sink_counts_the_in_flight_event_as_lost(
     sink = guard_module._JsonlInventorySink(str(tmp_path / "inventory.jsonl"), 0)
     event = InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False)
     sink(event)
-    assert in_write.wait(10)
-    sink(event)
-    sink.close()
-    assert sink.lost_at_close == 2
-    release.set()
+    try:
+        # One event held in the write, one queued; both stay unhandled until
+        # the test releases the writer, so the count does not depend on timing.
+        assert in_write.wait(10)
+        sink(event)
+        sink.close()
+        assert sink.lost_at_close == 2
+    finally:
+        release.set()
+        sink._thread.join(timeout=10)
+    assert not sink._thread.is_alive()
 
 
 def test_inventory_sink_suppressed_drop_report_is_logged_at_next_emit(
