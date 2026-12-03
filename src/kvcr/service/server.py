@@ -208,6 +208,7 @@ class _PoolRegistry:
         tier_config: _TierConfig,
         liveness: PidfdLiveness,
         control_bind: tuple[str, int],
+        control_advertise_host: str | None = None,
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give a pool group to a primary and return its Guard endpoint.
 
@@ -216,7 +217,9 @@ class _PoolRegistry:
         """
         if self._refusing.is_set():
             raise KVCRServiceError("KVCR pool registry is closed")
-        return self._guard(guard_index).claim(liveness, tier_config, control_bind)
+        return self._guard(guard_index).claim(
+            liveness, tier_config, control_bind, control_advertise_host
+        )
 
     def release(self, guard_index: int, lease: "_Lease") -> None:
         self._guard(guard_index).release(lease)
@@ -481,6 +484,7 @@ class _ThreadingUnixServer(
             request.tier_config,
             liveness,
             (request.control_host, request.control_port),
+            request.control_advertise_host,
         )
         if guard is None:
             raise KVCRServiceError("KVCR claim succeeded without a Guard")

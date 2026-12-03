@@ -560,3 +560,20 @@ def test_pool_hold_starts_heartbeat_only_when_granted(monkeypatch) -> None:
     thread.start.assert_not_called()
     KVCRPoolHold(**kwargs, _heartbeat_enabled=True)
     thread.start.assert_called_once_with()
+
+
+def test_claim_carries_an_optional_advertise_host() -> None:
+    base = {
+        "guard_index": 0,
+        "compatibility_digest": "d",
+        "tier_config": {"pool_layouts": [["", 16]], "g3": None},
+        "control_host": "127.0.0.1",
+        "control_port": 5555,
+        "version": protocol_module._PROTOCOL_VERSION,
+    }
+    assert msgspec.convert(base, type=_Claim).control_advertise_host is None
+    claim = msgspec.convert(dict(base, control_advertise_host="10.1.2.3"), type=_Claim)
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(claim), type=_Claim)
+    assert decoded.control_advertise_host == "10.1.2.3"
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.convert(dict(base, control_advertise_host=""), type=_Claim)
