@@ -682,6 +682,37 @@ def test_used_router_move_consent_admits_no_echo_less_write(pairs, monkeypatch):
     assert remote.moved_to == {} and remote.poll() == []
 
 
+# F1 (P2): consent is spent even when its key is excluded (pending at the
+# source), so a later echo-less Guard write of that key moves nothing.
+def test_excluded_router_move_consent_admits_no_echo_less_write(pairs, monkeypatch):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1])
+    key = _key(1)
+    held = _hold_moves(monkeypatch, source)
+    _router_move(source, target.control.endpoint)
+    _wait_until(lambda: held)
+    source.now = 0.5  # inside the consent window
+    source.agent.state = "DONE"
+    handler = source.kvcr._core._invalidation_handler
+    with source.kvcr._core._state_lock:
+        handler._pending[key] = (None, None)  # key is pending at the source
+    target.control.incoming.append(held[0])  # the router write: key excluded
+    pair.until(lambda: pair.idle() and _start_writes_for(target, key))
+    with source.kvcr._core._state_lock:
+        handler._pending.pop(key)
+    assert source.removed() == set()
+    request = msgspec.msgpack.decode(held[0], type=_KeysToFetch)
+    request.move_id = None  # an echo-less Guard write, no router consent left
+    writes = _start_writes_for(target, key)
+    target.control.incoming.append(msgspec.msgpack.encode(request))
+    pair.until(lambda: pair.idle() and _start_writes_for(target, key) > writes)
+    assert source.kvcr.query([key]) == [_HIT]
+    assert source.removed() == set()
+    assert target.kvcr.query([key]) == [_MISS]
+    assert source.kvcr._core._remote_fw_dram._sources.router_moves == {}
+
+
 # F1: started moves keep counting against the bound until they finish.
 def test_stalled_guard_bound_stops_new_starts():
     worker = _Worker(slots=8, watermark=0, max_in_flight=2)

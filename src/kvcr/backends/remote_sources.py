@@ -489,6 +489,12 @@ class _RemoteSources:
     def start_source_pin(self, op: _SourcePinOp) -> None:
         kvcr = self._kvcr
         # Decide admission once; retries retain the original request positions.
+        asked = None
+        if op.move_id is None and op.move and self.admit_move is not None:
+            # Consent is single-use per id-less write: take it for every named
+            # key before any exclusion so none outlives this write.
+            now = kvcr._clock()
+            asked = {k for k in op.keys if self.router_moves.pop(k, 0.0) > now}
         pending = kvcr._invalidation_handler._pending
         if pending:
             op.excluded.update(op.keys.intersection(pending))
@@ -516,12 +522,10 @@ class _RemoteSources:
             if busy:
                 op.excluded.update(busy)
                 op.keys = op.keys.difference(busy)
-        if op.move_id is None and op.move and self.admit_move is not None:
+        if asked is not None:
             # An offloading source takes an uncorrelated move only for keys its
             # own router kv.move asked for: a Guard that does not echo move_id
             # (or answers after abandonment) must not skip admission.
-            now = kvcr._clock()
-            asked = {k for k in op.keys if self.router_moves.pop(k, 0.0) > now}
             op.excluded.update(op.keys.difference(asked))
             op.keys = op.keys.intersection(asked)
         elif op.move_id is not None:
