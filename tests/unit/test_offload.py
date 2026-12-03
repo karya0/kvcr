@@ -60,9 +60,10 @@ class _FakeTarget:
         self.started: list[list[BlockKey]] = []
         self.outcomes: list[tuple[BlockKey, bool]] = []
         self.closed = False
+        self.admitting = True
 
     def admits(self, key, record):
-        return True
+        return self.admitting
 
     def start(self, keys, deadline):
         self.started.append(list(keys))
@@ -169,7 +170,12 @@ def test_offload_starts_lowest_scores_only_below_the_watermark():
     worker.store([0, 1, 2])  # 5 free of 8: at or above the 4-slot watermark
     worker.kvcr.poll_completed()
     assert fake.started == []
+    # The deposit takes the free slots before its own blocks are evictable, so
+    # admit nothing until every block can be ranked.
+    fake.admitting = False
     worker.store([3, 4, 5, 6, 7])
+    assert fake.started == []
+    fake.admitting = True
     for _ in range(3):
         worker.kvcr.poll_completed()
     # Lowest scores first, key 2 routed to DROP, at most N in one batch.
@@ -329,7 +335,8 @@ def test_offloader_moves_a_block_to_a_remote_kvcr(pairs):
     source.agent.state = "DONE"
     pair.until(lambda: offloader.moved == 1 and pair.idle())
     assert offloader.in_flight == 0
-    assert source.kvcr.query([_key(i) for i in range(3)]) == [_MISS, _HIT, _HIT]
+    # The moved-to record keeps key 0 fetchable from the remote, without a hint.
+    assert source.kvcr.query([_key(i) for i in range(3)]) == [_FETCHABLE, _HIT, _HIT]
     assert source.removed() == {_key(0)}
     assert target.kvcr.query([_key(0)]) == [_HIT]
     # Two free slots meet the watermark: nothing else starts.
@@ -343,7 +350,9 @@ def test_offload_off_leaves_poll_unchanged(monkeypatch):
     core = worker.kvcr._core
     assert core._offloader is None
     assert core._remote_fw_dram._sources.move_finished is None
-    worker.store([0, 1, 2])
+    # Two deposits: one deposit cannot evict its own blocks to fit a third.
+    worker.store([0, 1])
+    worker.store([2])
     assert not any(
         _decode_control_message(raw)["type"] == "keys_to_fetch"
         for _, raw in worker.control.sent
