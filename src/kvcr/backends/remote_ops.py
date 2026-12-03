@@ -97,6 +97,16 @@ class _Invalidate(_PeerMessage, tag="invalidate"):
     move_id: int | None = None
 
 
+@dataclass(frozen=True)
+class _LocalEviction:
+    """Source copies this node evicts after its own accepted write.
+
+    Not a control message: the wire decoder cannot produce one."""
+
+    keys: tuple[BlockKey, ...]
+    key_layout: tuple[str, ...]
+
+
 class _TargetMetadata(_PeerMessage, tag="target_metadata"):
     pass
 
@@ -657,7 +667,7 @@ class _SourceWriteOp(_RemoteOp):
             self.moving = tuple(key for key in self.moving if key not in accepted)
             if self.evictions:
                 backend._progress_outbound.extend(
-                    _Invalidate(keys=retained, key_layout=layout)
+                    _LocalEviction(retained, layout)
                     for layout, keys in self.evictions.items()
                     if (retained := tuple(key for key in keys if key in accepted))
                 )

@@ -185,7 +185,8 @@ class _RemoteDramTarget:
         self, move_id: int, keys: tuple[BlockKey, ...]
     ) -> tuple[BlockKey, ...]:
         # The Guard already held these keys of the batch (e.g. a re-offload that
-        # hit its cache): that is a finished move. Only they may drop.
+        # hit its cache): that is a finished move. Of this invalidate, only
+        # they drop.
         matched = self._matching(move_id, keys)
         records = self._core._block_record_map
         for key in matched:

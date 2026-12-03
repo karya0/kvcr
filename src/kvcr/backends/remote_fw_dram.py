@@ -52,6 +52,7 @@ from .remote_ops import (
     _Invalidate,
     _KeysToFetch,
     _known_reason,
+    _LocalEviction,
     _NvtxState,
     _outcome,
     _PeerMessage,
@@ -492,13 +493,24 @@ class _RemoteFWDram:
                     )
             elif isinstance(item, _ProgressUpdate):
                 self._apply_progress_update(item)
+            elif isinstance(item, _LocalEviction):
+                self._kvcr._invalidation_handler.submit(
+                    item.keys, key_layout=item.key_layout
+                )
             elif isinstance(item, _Invalidate):
-                # The destination holds these keys; drop eligible local copies.
-                # One answering an offload batch drops only that batch's keys.
-                keys = item.keys
+                # From the wire: the destination holds these keys. One answering
+                # an offload batch drops only that batch's keys; on an offloading
+                # source, one without an id drops only keys a router kv.move of
+                # this source asked for (consent is single-use), never an
+                # echo-less Guard's cached hits.
+                keys, sources = item.keys, self._sources
                 if item.move_id is not None:
-                    observer = self._sources.invalidated
+                    observer = sources.invalidated
                     keys = () if observer is None else observer(item.move_id, keys)
+                elif sources.admit_move is not None:
+                    now = self._kvcr._clock()
+                    asked = sources.router_moves
+                    keys = tuple(k for k in keys if asked.pop(k, 0.0) > now)
                 self._kvcr._invalidation_handler.submit(
                     keys, key_layout=item.key_layout
                 )

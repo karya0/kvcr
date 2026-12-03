@@ -21,7 +21,13 @@ from _kvcr_test_utils import (
 from test_kvcr_remote_target import _CopyingWriteAgent, _Pair, _Peer
 
 from kvcr.backends.remote_offload import _RemoteDramTarget
-from kvcr.backends.remote_ops import _failed_result, _fetch_groups, _KeysToFetch
+from kvcr.backends.remote_ops import (
+    _failed_result,
+    _fetch_groups,
+    _Invalidate,
+    _KeysToFetch,
+    _LocalEviction,
+)
 from kvcr.config import KVCRConfig, LocalDramOptions, RemoteOffloadOptions
 from kvcr.policy import RemoteG2LRUPolicy
 from kvcr.runtime.progress import _FAILED_RESULT
@@ -934,6 +940,104 @@ def test_reoffload_of_a_guard_held_key_records_via_the_invalidate(pairs):
         if (message := _decode_control_message(raw))["type"] == "invalidate"
     ]
     assert invalidates == moves[-1:]
+
+
+def _guard_held_copy(pair):
+    """Move key 1 to the Guard, then fetch a copy back: both hold it."""
+    source, target = pair.source, pair.target
+    source.store([1])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    key = _key(1)
+    source.agent.state = "DONE"
+    assert _start(core, remote, [key], 6.0) == [key]
+    pair.until(lambda: remote._outcomes and pair.idle())
+    assert remote.poll() == [(key, True)]
+    target.agent.state = "DONE"
+    handle = core.fetch([key], source_endpoint=GUARD, source_hashes={key: 1})
+    pair.until(lambda: handle in source.results and pair.idle())
+    result = source.results.pop(handle)[key]
+    assert source.kvcr.release([result.release_handle]) == [
+        (result.release_handle, True)
+    ]
+    assert source.kvcr.query([key]) == target.kvcr.query([key]) == [_HIT]
+    remote.moved_to.clear()
+    return remote
+
+
+def _spy_main(monkeypatch, worker, kind) -> list:
+    """Record each ``kind`` item the worker's owner thread applies."""
+    seen, backend = [], worker.kvcr._core._remote_fw_dram
+    poll_main = backend.poll_main
+
+    def spy(items):
+        poll_main(items)
+        seen.extend(item for item in items if isinstance(item, kind))
+
+    monkeypatch.setattr(backend, "poll_main", spy)
+    return seen
+
+
+# P3: an echo-less Guard answering a re-offload from its cache sends an id-less
+# invalidate; without router consent the offloading source keeps its copy.
+@pytest.mark.parametrize("now", [0.5, 6.5], ids=["live", "abandoned"])
+def test_echo_less_cached_hit_invalidate_drops_nothing(pairs, monkeypatch, now):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    remote = _guard_held_copy(pair)
+    core, key = source.kvcr._core, _key(1)
+    held = _hold_moves(monkeypatch, source)
+    seen = _spy_main(monkeypatch, source, _Invalidate)
+    assert _start(core, remote, [key], 6.0) == [key]
+    _wait_until(lambda: held)
+    request = msgspec.msgpack.decode(held[0], type=_KeysToFetch)
+    request.move_id = None  # the Guard never sees, so never echoes, an id
+    source.now = now
+    target.control.incoming.append(msgspec.msgpack.encode(request))
+    pair.until(lambda: seen and pair.idle())
+    pair.pump()
+    assert [item.move_id for item in seen] == [None]
+    assert source.kvcr.query([key]) == target.kvcr.query([key]) == [_HIT]
+    assert remote.moved_to == {} and remote.poll() == []
+
+
+# P3: a router kv.move to a destination already holding the key is answered
+# by an id-less invalidate; the offloading source drops its copy on consent.
+def test_router_move_to_a_holder_drops_on_an_offloading_source(pairs):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    remote = _guard_held_copy(pair)
+    key = _key(1)
+    writes = _start_writes_for(target, key)
+    _router_move(source, target.control.endpoint)
+    pair.until(lambda: source.kvcr.query([key]) == [_MISS] and pair.idle())
+    assert target.kvcr.query([key]) == [_HIT]
+    assert _start_writes_for(target, key) == writes
+    assert source.kvcr._core._remote_fw_dram._sources.router_moves == {}
+    assert remote.moved_to == {} and remote.poll() == []
+
+
+# P3: an offloading source still evicts what an evict_on_fetch took.
+def test_evict_on_fetch_on_an_offloading_source_evicts(pairs, monkeypatch):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1])
+    _RemoteDramTarget(source.kvcr._core, GUARD)
+    assert source.kvcr._core._remote_fw_dram._sources.admit_move is not None
+    seen = _spy_main(monkeypatch, source, _LocalEviction)
+    target.kvcr._core._key_adapter = _PrefixAdapter()
+    action = _HintAction(
+        "evict", "kv.evict_on_fetch", "1.0",
+        {"source_control_endpoint": source.control.endpoint, "block_hashes": [1]},
+    )  # fmt: skip
+    target.kvcr.submit_hint(_HintEnvelope("0.1", "m1", [action]), "req")
+    key = _key(1)
+    source.agent.state = "DONE"
+    handle = target.kvcr.deliver({key: [target.ref()]}, "req")
+    pair.until(lambda: handle in target.results and pair.idle())
+    assert target.results.pop(handle)[key].success
+    pair.until(lambda: source.kvcr.query([key]) == [_MISS] and pair.idle())
+    assert [item.keys for item in seen] == [(key,)]
 
 
 # F2: an invalidate settles only keys of the batch whose id it echoes.
