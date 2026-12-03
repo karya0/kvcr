@@ -258,6 +258,7 @@ class _KVCRCore:
         self._state_lock = threading.RLock()
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
         self._block_hash_map: dict[int | bytes, BlockKey | set[BlockKey]] = {}
+        self._retained_g3_keys: Collection[BlockKey] = ()
         # Preserve remote selections until a successful fetch or discard_hint().
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
         self._no_retain: set[int] = set()
@@ -420,6 +421,9 @@ class _KVCRCore:
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
         for key, record in records.items():
+            if record.local_dram is None and key in self._retained_g3_keys:
+                self._update_block_hash(key)
+                continue
             if (
                 record.block_hash is None
                 and (block_hash := local_dram._source_hash(key, record)) is not None
@@ -473,12 +477,19 @@ class _KVCRCore:
             key = self._block_hash_map.get(block_hash)
             if key is None:
                 failures[block_hash] = "not_found"
-            elif isinstance(key, set):
-                failures[block_hash] = "ambiguous_hash"
-            elif (local := source_index.get(key)) is None:
-                failures[block_hash] = "source_not_transferable"
-            else:
+                continue
+            if isinstance(key, set):
+                matches, reason = key, "ambiguous_hash"
+            elif (local := source_index.get(key)) is not None:
                 ready[local.key_layout][key] = block_hash
+                continue
+            else:
+                matches, reason = (key,), "source_not_transferable"
+            if self._retained_g3_keys and all(
+                self._block_record_map[k].local_dram is None for k in matches
+            ):
+                reason = "not_found"
+            failures[block_hash] = reason
         for layout, keys in ready.items():
             sizes = tuple(
                 self._block_sizes[label.partition(":")[0]] for label in layout
@@ -1069,7 +1080,7 @@ class _KVCRCore:
             local and local.state is _LocalDramState.READY and not local.pending_labels
         )
         entry = self._block_hash_map.get(block_hash)
-        if resident:
+        if resident or key in self._retained_g3_keys:
             if entry is None:
                 self._block_hash_map[block_hash] = key
             elif isinstance(entry, set):
@@ -1456,6 +1467,7 @@ class _KVCRCore:
             and record.g3 is None
             and not record.in_flight_ops
             and not record.pending_invalidation
+            and key not in self._retained_g3_keys
         ):
             self._block_record_map.pop(key)
 

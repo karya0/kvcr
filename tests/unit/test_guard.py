@@ -510,13 +510,15 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
 
         assert journal.pending == []
         assert order == [
-            ("adopt", (first, second)),
+            ("adopt", (first, second, g3_only)),
             # Dropped before a slot moves: it describes rows about to be overwritten.
             "clear",
             "start",
         ]
         assert cores[0].adopt_recovery_records.call_args.args[0] is promoted_records
         assert set(guard._recovery._g3_records) == {first, g3_only}
+        assert promoted_records[g3_only].g3 is None
+        assert promoted_records[g3_only].block_hash == on_disk.block_hash
 
         # Speculative serving cannot certify death, but the same core must
         # publish the tombstone once pidfd confirms the primary has exited.
@@ -537,9 +539,7 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
         assert backend._send_control.call_args.args[2].dead_incarnation == "primary"
 
         # A replacement claims the pool. What is kept must be what a replay
-        # gives: the half-written G2 slot is dropped, and the G3 halves are
-        # carried whole -- g3_only no longer names any live record, so a
-        # rebuild from the core's map could not produce it.
+        # gives: the half-written G2 slot is dropped and the G3 halves restored.
         retained_g3 = guard._recovery._g3_records[first][0]
         records = cores[0]._block_record_map
         first_residency = records[first].local_dram
