@@ -836,34 +836,28 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
     assert len(path.read_text().splitlines()) == 4
 
 
-def test_inventory_sink_counts_the_in_flight_event_as_lost(
-    monkeypatch, tmp_path
-) -> None:
+def test_inventory_sink_counts_the_in_flight_event_as_lost(tmp_path) -> None:
+    entered = threading.Event()
+    dequeued = threading.Event()
     release = threading.Event()
-    in_write = threading.Event()
-
-    class _StalledFile:
-        def write(self, _text):
-            in_write.set()
-            # No timeout: only the test releases the writer.
-            release.wait()
-
-        def flush(self):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(
-        guard_module, "open", lambda *a, **k: _StalledFile(), raising=False
-    )
     sink = guard_module._JsonlInventorySink(str(tmp_path / "inventory.jsonl"), 0)
+    real_get = sink._queue.get
+
+    def stalled_get(*args, **kwargs):
+        entered.set()
+        item = real_get(*args, **kwargs)
+        dequeued.set()
+        # No timeout: only the test releases the writer, which holds the
+        # event between dequeue and handling, where a qsize() sample misses it.
+        release.wait()
+        return item
+
+    sink._queue.get = stalled_get
     event = InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False)
-    sink(event)
     try:
-        # One event held in the write, one queued; both stay unhandled until
-        # the test releases the writer, so the count does not depend on timing.
-        assert in_write.wait(10)
+        assert entered.wait(10)
+        sink(event)
+        assert dequeued.wait(10)
         sink(event)
         sink.close()
         assert sink.lost_at_close == 2
