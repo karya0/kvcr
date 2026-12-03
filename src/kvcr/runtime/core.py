@@ -1107,16 +1107,26 @@ class _KVCRCore:
     ) -> bool:
         if not keys:
             return True
+        callback = self._inventory_sink_callback
+        hashes = None
+        if callback is not None:
+            # Read before _update_block_hash clears a removed key's hash.
+            records = self._block_record_map
+            hashes = tuple(
+                None if (record := records.get(key)) is None else record.block_hash
+                for key in keys
+            )
+            if all(block_hash is None for block_hash in hashes):
+                hashes = None
         if removed and self._source_index_enabled:
             for key in keys:
                 self._update_block_hash(key)
-        callback = self._inventory_sink_callback
         kind = "removed" if removed else "stored"
         if callback is None:
             if self._key_history_enabled:
                 self._log_key_history("inventory_no_callback", keys, tier, kind)
             return False
-        event = InventoryEvent(tuple(keys), tier, removed)
+        event = InventoryEvent(tuple(keys), tier, removed, hashes)
         try:
             callback(event)
         except Exception:
