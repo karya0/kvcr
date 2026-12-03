@@ -66,7 +66,7 @@ class _KeysToFetch(_PeerMessage, tag="keys_to_fetch"):
     message_id: str | None
     move: bool
     groups: tuple[_FetchGroup, ...]
-    # Set by a source configured with a compatibility digest: a capacity-only
+    # Set by every source (the digest only when configured): a capacity-only
     # Guard takes its layout from the first writer and checks each peer once.
     pool_layouts: list[tuple[str, int]] | None = None
     compatibility_digest: str | None = None

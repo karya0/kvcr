@@ -305,3 +305,19 @@ def test_completed_prefetch_emits_an_r1_ack_line(guard_pair, tmp_path):
             "block_hashes": [123],
         }
     ]
+
+
+def test_digestless_writer_is_checked_by_layout_only(capacity, caplog):
+    caplog.set_level("INFO", logger="kvcr.service.guard")
+    _deliver(capacity, _request())
+    _read(capacity)
+    matching = _request("tcp://vllm:1", digest=None)
+    mismatched = _request("tcp://vllm2:1", layouts=[("", 8)], digest=None)
+    capacity.channel.incoming.extend([matching, mismatched, matching])
+    assert _read(capacity) == [matching, matching]
+    assert caplog.text.count("by layout only") == 1
+    # A digest-less first writer fixes the layout alone.
+    gate = _FirstWriterGate(_Channel())
+    gate._channel.incoming.append(_request(digest=None))
+    assert gate.take_first_writer(lambda layouts: True)
+    assert (gate.pool_layouts, gate.compatibility_digest) == (_LAYOUT, None)

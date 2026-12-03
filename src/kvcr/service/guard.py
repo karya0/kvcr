@@ -389,11 +389,7 @@ class _FirstWriterGate:
                     self._held.append((message, received_at))
                 continue
             request = self._request(message)
-            if (
-                request is None
-                or request.compatibility_digest is None
-                or not request.pool_layouts
-            ):
+            if request is None or not request.pool_layouts:
                 continue  # nothing to configure from: dropped
             layouts = [(str(name), int(size)) for name, size in request.pool_layouts]
             if not fits(layouts):
@@ -402,8 +398,17 @@ class _FirstWriterGate:
             self.pool_layouts = layouts
             self.compatibility_digest = request.compatibility_digest
             self._remember(request, True)
+            self._log_digest_skipped(request)
             self._held.append((message, received_at))
         return self.pool_layouts is not None
+
+    def _log_digest_skipped(self, request: _KeysToFetch) -> None:
+        # Called once per peer: the outcome is remembered.
+        if request.compatibility_digest is None or self.compatibility_digest is None:
+            logger.info(
+                "KVCR capacity Guard checked peer %s by layout only (no digest)",
+                (request.sender_control_endpoint, request.sender_incarnation),
+            )
 
     @staticmethod
     def _request(message: bytes) -> _KeysToFetch | None:
@@ -423,15 +428,20 @@ class _FirstWriterGate:
         known = self._peers.get(peer)
         if known is not None:
             return known
-        if request.compatibility_digest is None or request.pool_layouts is None:
+        if request.pool_layouts is None:
             return False
         layouts = [(name, size) for name, size in request.pool_layouts]
-        compatible = (
-            request.compatibility_digest == self.compatibility_digest
-            and layouts == self.pool_layouts
+        # vLLM passes no digest outside claim mode: a digest is compared only
+        # when both sides have one; the layout always is.
+        compatible = layouts == self.pool_layouts and (
+            request.compatibility_digest is None
+            or self.compatibility_digest is None
+            or request.compatibility_digest == self.compatibility_digest
         )
         if not compatible:
             logger.warning("KVCR capacity Guard refuses incompatible peer %s", peer)
+        else:
+            self._log_digest_skipped(request)
         self._remember(request, compatible)
         return compatible
 
@@ -1302,7 +1312,7 @@ class _Guard:
         """
         started = time.monotonic()
         gate = self._gate
-        self._recovery._compatibility_digest = gate.compatibility_digest
+        self._recovery._compatibility_digest = gate.compatibility_digest or ""
         self._recovery.configure(gate.pool_layouts)
         self._configured = _TierConfig(gate.pool_layouts, None)
         self._prepare_core()

@@ -232,7 +232,7 @@ The five flags above are required in claim mode. A capacity-only Guard (below) r
 
 With `--control-port` the service runs one Guard (`--guard-count 1`) that no worker claims. It binds `--control-host:--control-port` itself (default host `0.0.0.0`) and advertises `tcp://<--control-advertise-host>:<port>`; without an advertise host it replies on the routes its requests carry. It holds blocks copied or moved to it (router `kv.prefetch`/`kv.move` with the Guard as destination) and serves fetches, with no lease, heartbeat, promotion or recovery. Claims are refused.
 
-There is no start-time layout or digest: the first `kv.prefetch`/`kv.move` request carrying pool layouts and a compatibility digest that fit the Guard's pools fixes both, and the Guard then sets up its core. A worker sends them when `RemoteFWDramOptions.compatibility_digest` is set. Every later request is checked once per (endpoint, incarnation); an incompatible peer is dropped alone and the Guard keeps serving. Before the first writer, every other message is dropped.
+There is no start-time layout or digest: the first `kv.prefetch`/`kv.move` request whose pool layouts fit the Guard's pools fixes the layout (and the digest, if it carries one), and the Guard then sets up its core. Workers always send their layouts; they send a digest when `RemoteFWDramOptions.compatibility_digest` is set. Every later request is checked once per (endpoint, incarnation): the layout must match, and the digest too when both sides have one. An incompatible peer is dropped alone and the Guard keeps serving. Before the first writer, every other message is dropped.
 
 With `--inventory-sink-path`, each such request that lands blocks on the Guard also writes one `{"kind": "hint_completed", "action_type", "action_id", "message_id", "block_hashes"}` line (the R1 ack), for a registrar that publishes the Guard's holdings.
 
@@ -245,6 +245,10 @@ MISSING (PoC P2s, not handled):
 - The first request waits for NIXL registration of the Guard's pools before its fetch starts. On a large pool the source may evict the blocks in the meantime, so warm the Guard with a small first request.
 - R1 acks are written only through the JSONL sink. Lines are dropped when its queue is full. There is no ack for blocks the Guard later evicts, and removed inventory events carry no hash (the #210 index clears it first).
 - Aggregated workers only: a disaggregated decode worker receives no hints.
+- Digest-less writers are checked by layout only (vLLM does not pass a digest outside claim mode). The skip is logged once per worker. If the first writer has no digest, no later digest is compared.
+- `/ready` can return 503 while the first writer's NIXL registration blocks the Guard thread.
+- A restarted Guard comes back empty and unconfigured, and nothing tells the registrar.
+- Commit 5d359ee's message ("reads each key's hash before `_update_block_hash` clears it on removal") no longer holds after the rebase onto #210. Removed events carry no hash, and the pushed history is left unchanged.
 
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 
