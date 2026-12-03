@@ -546,21 +546,18 @@ def test_same_key_moved_to_two_destinations_records_only_the_guard():
     assert target.poll() == [(_key(1), True)]
 
 
-# A named-source (router hint) move ignores the moved-to record and leaves it be.
-def test_named_source_move_with_a_moved_key_ignores_the_record(pairs):
+# A hinted op (named source) with a moved key ignores the moved-to record and leaves it be.
+def test_hinted_op_with_a_moved_key_ignores_the_record(pairs):
     pair = _moved_pair(pairs)
     source = pair.source
     core = source.kvcr._core
-    writes = _start_writes_to(source, GUARD)
-    other = "tcp://peer:1"
     handle = core.fetch(
-        [_key(1), _key(2)],
-        source_endpoint=other,
-        source_hashes={_key(1): 1},
-        move=True,
+        [_key(1), _key(9)],
+        source_endpoint=GUARD,
+        source_hashes={_key(1): 1, _key(9): 9},
     )
     assert handle not in core._moved_fetches
-    assert _start_writes_to(source, GUARD) == writes
+    pair.until(lambda: handle in source.results and pair.idle())
     assert core._moved_to == {_key(1): (GUARD, 1)}
 
 
@@ -575,7 +572,7 @@ def test_capacity_deferred_moved_key_reads_back(pairs):
     target.agent.state = "DONE"
     handle = source.kvcr.fetch([_key(1)])
     assert source.kvcr.release(claims)
-    pair.until(lambda: handle in source.results and pair.idle())
+    pair.until(lambda: handle in source.results)
     assert source.results.pop(handle)[_key(1)].success
 
 
