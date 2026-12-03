@@ -313,7 +313,7 @@ def test_remote_target_moves_only_after_write_accepted(pairs, monkeypatch, accep
         monkeypatch.setattr(target.control, "send", hold_ack)
     with core._state_lock:
         assert remote.admits(key, core._block_record_map[key])
-        remote.start([key], 0.0)
+        remote.start([key], 6.0)  # the source pin admits only before it
     source.agent.state = "DONE"
     if not accepted:
         pair.until(lambda: held)
