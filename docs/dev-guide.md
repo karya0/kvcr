@@ -247,6 +247,9 @@ MISSING (PoC P2s, not handled):
 - Aggregated workers only: a disaggregated decode worker receives no hints.
 - Digest-less writers are checked by layout only (vLLM does not pass a digest outside claim mode). The skip is logged once per worker. If the first writer has no digest, no later digest is compared.
 - `/ready` can return 503 while the first writer's NIXL registration blocks the Guard thread.
+- End-to-end preconditions: set `--startup-timeout-seconds` above the NIXL registration time of the pools, and set `--control-advertise-host` so peers get a reachable `tcp://` address instead of the request's route.
+- Readers are unchecked: a fetching peer's layout and digest are not compared with the Guard's.
+- With several cache groups, an ack can cover a block the Guard has already evicted (`hint_handler.py:373`).
 - A restarted Guard comes back empty and unconfigured, and nothing tells the registrar.
 - Commit 5d359ee's message ("reads each key's hash before `_update_block_hash` clears it on removal") no longer holds after the rebase onto #210. Removed events carry no hash, and the pushed history is left unchanged.
 
