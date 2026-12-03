@@ -82,7 +82,9 @@ class _Offloader:
         self._max_in_flight = max_in_flight
         self._backoff = backoff_ms / 1000
         config = core.config
-        # Outlasts a write's WAITING_ACK extension (remote_ops WAITING_ACK).
+        # Roughly outlasts a write's WAITING_ACK extension (remote_ops WAITING_ACK).
+        # Only bounds how long a move holds budget: it is no correctness guarantee,
+        # and the target keeps a late move's record until the move finishes.
         self._timeout = (config.abandon_timeout_ms + config.operation_timeout_ms) / 1000
         self._in_flight: dict[BlockKey, _InFlight] = {}
         self._retry_after: dict[BlockKey, float] = {}
@@ -135,6 +137,14 @@ class _Offloader:
             self._paused_until = -math.inf
         elif idle:
             self._paused_until = now + self._backoff
+            logger.warning(
+                "KVCR offload to %s tier unanswered: %d moves expired, paused %.1fs",
+                self._target.tier.value,
+                len(expired),
+                self._backoff,
+            )
+        if failed:
+            logger.info("KVCR offload failed moves=%d", failed)
         if (moved or failed or gone or expired) and logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "KVCR_EVENT offload_settled tier=%s moved=%d failed=%d gone=%d "

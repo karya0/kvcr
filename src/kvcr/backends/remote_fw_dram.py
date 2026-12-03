@@ -493,6 +493,8 @@ class _RemoteFWDram:
                 self._apply_progress_update(item)
             elif isinstance(item, _Invalidate):
                 # The destination holds these keys; drop eligible local copies.
+                if self._sources.invalidated is not None:
+                    self._sources.invalidated(item.sender_control_endpoint, item.keys)
                 self._kvcr._invalidation_handler.submit(
                     item.keys, key_layout=item.key_layout
                 )
@@ -1089,6 +1091,7 @@ class _RemoteFWDram:
             local_sources=(),
             _backend=self,
             g2_only=payload.g2_only,
+            target_endpoint=payload.sender_control_endpoint,
             route=(target_agent, self._route_generation.get(target_agent, 0)),
             nvtx_state=_NvtxState(
                 requested_blocks=len(keys),

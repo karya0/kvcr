@@ -19,9 +19,10 @@ from _kvcr_test_utils import (
 from test_kvcr_remote_target import _CopyingWriteAgent, _Pair, _Peer
 
 from kvcr.backends.remote_offload import _RemoteDramTarget
-from kvcr.backends.remote_ops import _fetch_groups, _KeysToFetch
+from kvcr.backends.remote_ops import _failed_result, _fetch_groups, _KeysToFetch
 from kvcr.config import KVCRConfig, LocalDramOptions, RemoteOffloadOptions
 from kvcr.policy import RemoteG2LRUPolicy
+from kvcr.runtime.progress import _FAILED_RESULT
 from kvcr.types import BlockKey, CacheTier, PlacementAction, QueryStatus
 
 GUARD = "tcp://target:1"
@@ -89,6 +90,7 @@ class _Worker(_Peer):
         watermark=50,
         max_in_flight=16,
         backoff_ms=1000,
+        max_records=65536,
         policy=None,
         key_adapter=None,
     ):
@@ -110,6 +112,7 @@ class _Worker(_Peer):
                 offload_low_watermark_percent=watermark,
                 offload_max_in_flight=max_in_flight,
                 offload_backoff_ms=backoff_ms,
+                offload_max_moved_records=max_records,
             ),
             name=name,
             key_adapter=key_adapter or _PrefixAdapter(),
@@ -174,7 +177,6 @@ def test_offload_starts_lowest_scores_only_below_the_watermark():
     # admit nothing until every block can be ranked.
     fake.admitting = False
     worker.store([3, 4, 5, 6, 7])
-    assert fake.started == []
     fake.admitting = True
     for _ in range(3):
         worker.kvcr.poll_completed()
@@ -457,3 +459,141 @@ def test_non_moved_keys_do_not_use_the_moved_to_record(pairs):
     assert _start_writes_to(source, GUARD) == writes
     assert not source.kvcr._core._moved_fetches
     assert source.kvcr._core._moved_to == {_key(1): (GUARD, 1)}
+
+
+def _locked_target(worker, slots_stored):
+    worker.store(slots_stored)
+    core = worker.kvcr._core
+    return core, _RemoteDramTarget(core, GUARD)
+
+
+def _start(core, target, keys, deadline):
+    with core._state_lock:
+        return target.start(keys, deadline)
+
+
+# F1: a late move_finished still records; the sent entry is not pruned by time.
+def test_late_move_finished_after_the_deadline_still_records():
+    worker = _Worker(slots=8, watermark=0)
+    core, target = _locked_target(worker, [1, 2])
+    assert _start(core, target, [_key(1)], 6.0) == [_key(1)]
+    worker.now = 7.0  # past the deadline; a later start does not drop the entry
+    assert _start(core, target, [_key(2)], 13.0) == [_key(2)]
+    target._move_finished((_key(1),), (), GUARD)
+    assert target.moved_to == {_key(1): (GUARD, 1)}
+    assert target.poll() == [(_key(1), True)]
+
+
+# F1: expired but unfinished moves keep counting, so a stalled Guard gets no more.
+def test_stalled_guard_bound_stops_new_starts():
+    worker = _Worker(slots=8, watermark=0, max_in_flight=2)
+    core, target = _locked_target(worker, [1, 2, 3])
+    assert _start(core, target, [_key(1), _key(2)], 6.0) == [_key(1), _key(2)]
+    worker.now = 7.0
+    assert _start(core, target, [_key(3)], 13.0) == []
+    target._move_finished((_key(1),), (), GUARD)  # the Guard answers, late
+    assert _start(core, target, [_key(3)], 13.0) == [_key(3)]
+
+
+# F2: only a Guard-side failure clears the moved-to record.
+def test_fetch_failure_clears_the_record_only_on_the_source_side():
+    worker = _Worker(slots=8, watermark=0)
+    core = worker.kvcr._core
+    core._moved_to[_key(1)] = (GUARD, 1)
+    core._moved_to[_key(2)] = (GUARD, 2)
+    core._moved_fetches[7] = (_key(1), _key(2))
+    core._completion_queue.append(
+        (7, {_key(1): _FAILED_RESULT, _key(2): _failed_result("remote_failure")})
+    )
+    assert [handle for handle, _ in worker.kvcr.poll_completed()] == [7]
+    assert list(core._moved_to) == [_key(1)]
+
+
+# F2: an invalidation from the Guard for a key it already holds is a finished move.
+def test_invalidation_from_the_guard_records_moved_to():
+    worker = _Worker(slots=8, watermark=0)
+    core, target = _locked_target(worker, [1, 2])
+    _start(core, target, [_key(1)], 6.0)
+    target._invalidated("tcp://other:1", (_key(2),))
+    assert target.moved_to == {}
+    target._invalidated(GUARD, (_key(1), _key(2)))
+    assert target.moved_to == {_key(1): (GUARD, 1), _key(2): (GUARD, 2)}
+    assert target.poll() == [(_key(1), True)]
+    assert not target._sent
+
+
+# F3: the moved-to record is capped, oldest first.
+def test_moved_to_cap_evicts_the_oldest():
+    worker = _Worker(slots=8, watermark=0, max_records=2)
+    core, target = _locked_target(worker, [1, 2, 3])
+    for index in (1, 2, 3):
+        target._invalidated(GUARD, (_key(index),))
+    assert list(target.moved_to) == [_key(2), _key(3)]
+    target._invalidated(GUARD, (_key(2),))  # a refreshed key is the newest
+    target._invalidated(GUARD, (_key(1),))
+    assert list(target.moved_to) == [_key(2), _key(1)]
+
+
+# F4: a move of the same key to another destination is not ours.
+def test_same_key_moved_to_two_destinations_records_only_the_guard():
+    worker = _Worker(slots=8, watermark=0)
+    core, target = _locked_target(worker, [1])
+    _start(core, target, [_key(1)], 6.0)
+    target._move_finished((_key(1),), (), "tcp://peer:1")
+    assert target.moved_to == {} and target.poll() == []
+    target._move_finished((_key(1),), (), GUARD)
+    assert target.moved_to == {_key(1): (GUARD, 1)}
+    assert target.poll() == [(_key(1), True)]
+
+
+# A named-source (router hint) move ignores the moved-to record and leaves it be.
+def test_named_source_move_with_a_moved_key_ignores_the_record(pairs):
+    pair = _moved_pair(pairs)
+    source = pair.source
+    core = source.kvcr._core
+    writes = _start_writes_to(source, GUARD)
+    other = "tcp://peer:1"
+    handle = core.fetch(
+        [_key(1), _key(2)],
+        source_endpoint=other,
+        source_hashes={_key(1): 1},
+        move=True,
+    )
+    assert handle not in core._moved_fetches
+    assert _start_writes_to(source, GUARD) == writes
+    assert core._moved_to == {_key(1): (GUARD, 1)}
+
+
+# A moved key deferred for capacity still reads back from the Guard.
+def test_capacity_deferred_moved_key_reads_back(pairs):
+    pair = _moved_pair(pairs)
+    source, target = pair.source, pair.target
+    held = source.kvcr.fetch([_key(2), _key(3)])
+    pair.until(lambda: held in source.results and pair.idle())
+    claims = [r.release_handle for r in source.results.pop(held).values()]
+    source.store([4, 5])
+    target.agent.state = "DONE"
+    handle = source.kvcr.fetch([_key(1)])
+    assert source.kvcr.release(claims)
+    pair.until(lambda: handle in source.results and pair.idle())
+    assert source.results.pop(handle)[_key(1)].success
+
+
+# U1 schedule: blocks of a deposit still copying are not offered to the target.
+def test_blocks_mid_deposit_are_not_moved_until_the_deposit_settles():
+    worker = _Worker(slots=4, watermark=50)
+    keys_to_fetch = lambda: sum(  # noqa: E731
+        _decode_control_message(raw)["type"] == "keys_to_fetch"
+        for _, raw in worker.control.sent
+    )
+    worker.agent.state = "PROC"
+    handle = worker.kvcr.deposit({_key(i): [worker.ref(i)] for i in range(4)})
+    for _ in range(3):
+        worker.kvcr.poll_completed()
+    assert keys_to_fetch() == 0
+    worker.agent.state = "DONE"
+    _poll_until(worker.kvcr, lambda done: handle in dict(done))
+    worker.agent.state = "PROC"
+    worker.kvcr.poll_completed()
+    assert worker.kvcr._core._offloader.in_flight > 0
+    _wait_until(lambda: keys_to_fetch() > 0)

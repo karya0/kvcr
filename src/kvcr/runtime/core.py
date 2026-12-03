@@ -39,6 +39,7 @@ from ..types import (
     InventoryEvent,
     MemoryRef,
     OpEntryResult,
+    OpEntryStatus,
     OpHandle,
     OpResult,
     PinHandle,
@@ -212,6 +213,8 @@ class _KVCRCore:
             raise ValueError("offload_max_in_flight must be positive")
         if self.config.offload_backoff_ms < 0:
             raise ValueError("offload_backoff_ms must not be negative")
+        if self.config.offload_max_moved_records <= 0:
+            raise ValueError("offload_max_moved_records must be positive")
 
         self.nixl_agent_name = self.config.nixl_agent_name
         self._key_history_enabled = os.getenv(
@@ -994,8 +997,23 @@ class _KVCRCore:
             for handle, entries in completed:
                 for key in self._moved_fetches.pop(handle, ()):
                     result = entries.get(key)
-                    if result is None or not result.success:
-                        self._moved_to.pop(key, None)
+                    # Only a failure on the Guard or transfer side says the Guard
+                    # no longer holds the key; a local deadline or capacity failure
+                    # (a bare FAILED with no reason) leaves the record intact.
+                    if result is None or not (
+                        result.success
+                        or (
+                            result.status is OpEntryStatus.FAILED
+                            and result.reason is None
+                        )
+                    ):
+                        if self._moved_to.pop(key, None) is not None:
+                            logger.warning(
+                                "KVCR moved-to record cleared after fetch-back "
+                                "failure key=%r reason=%s",
+                                key,
+                                None if result is None else result.reason,
+                            )
         if self._nvtx_operations:
             for handle, _ in completed:
                 trace = self._nvtx_operations.pop(handle, None)

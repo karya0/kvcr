@@ -84,10 +84,16 @@ class _RemoteSources:
         # Pins retained while their source operations execute.
         self._fw_pins_by_op: dict[_OpId, set[PinHandle]] = {}
         self._releasing_framework_pins: set[PinHandle] = set()
-        # Owner-thread observer of finished moves: (marked keys, keys kept).
+        # Owner-thread observer of finished moves: (marked keys, keys kept,
+        # destination control endpoint).
         self.move_finished: (
-            Callable[[tuple[BlockKey, ...], tuple[BlockKey, ...]], None] | None
+            Callable[[tuple[BlockKey, ...], tuple[BlockKey, ...], str | None], None]
+            | None
         ) = None
+        # Owner-thread observer of an invalidation: (sender endpoint, keys).
+        self.invalidated: Callable[[str | None, tuple[BlockKey, ...]], None] | None = (
+            None
+        )
 
     def retry_releases(self) -> None:
         self._release_framework_pins(tuple(self._releasing_framework_pins))
@@ -108,7 +114,7 @@ class _RemoteSources:
             pins = self._fw_pins_by_op.pop(item.op_id, None)
             if item.state is _SourceWriteState.FINISHED:
                 if item.marked and self.move_finished is not None:
-                    self.move_finished(item.marked, item.moving)
+                    self.move_finished(item.marked, item.moving, item.target_endpoint)
                 if item.moving:
                     self._kvcr._invalidation_handler.reopen(item.moving)
                 self._kvcr._remove_block_dependencies(item)

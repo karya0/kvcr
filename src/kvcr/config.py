@@ -157,6 +157,8 @@ class KVCRConfig(msgspec.Struct, frozen=True):
     offload_low_watermark_percent: float = 0
     offload_max_in_flight: int = 16
     offload_backoff_ms: int = 5000
+    # Moved-to records kept for fetching moved blocks back; oldest dropped first.
+    offload_max_moved_records: int = 65536
     nixl_listen_port: int | None = None
     startup_timeout_seconds: int | None = None
 

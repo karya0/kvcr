@@ -615,6 +615,8 @@ class _SourceWriteOp(_RemoteOp):
     moving: tuple[BlockKey, ...] = ()
     # The move's keys when written; those no longer in moving were accepted.
     marked: tuple[BlockKey, ...] = ()
+    # The destination's control endpoint, when it sent one.
+    target_endpoint: str | None = None
     # None means copy; else the keys to evict by layout, set at source preparation.
     evictions: dict[tuple[str, ...], list[BlockKey]] | None = None
     # None uses caller cleanup; a tuple (even empty) is owned by progress.
