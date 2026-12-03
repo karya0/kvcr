@@ -248,6 +248,7 @@ def guard_pair(monkeypatch):
     gate.pool_layouts, gate.compatibility_digest = _LAYOUT, _DIGEST
     target = pair.target.kvcr._core
     target._remote_fw_dram._control = target.framework_control = gate
+    pair.gate = gate
     pair.target_reports = _record_hint_results(monkeypatch, pair.target.kvcr)
     return pair
 
@@ -259,23 +260,29 @@ def _set_digest(pair, digest):
     )
 
 
-@pytest.mark.parametrize("digest", [_DIGEST, None])
-def test_prefetch_copies_to_the_guard_only_from_a_digest_source(guard_pair, digest):
+@pytest.mark.parametrize(
+    "digest,copied", [(_DIGEST, True), (None, True), ("model-b", False)]
+)
+def test_prefetch_copies_to_the_guard_unless_the_digest_differs(
+    guard_pair, digest, copied
+):
     pair = guard_pair
     _set_digest(pair, digest)
     pair.source.agent.state = "DONE"
     hint = _independent("action", pair.target.control.endpoint, (123,), "kv.prefetch")
     pair.source.kvcr.submit_hint(_envelope(hint))
     hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
-    if digest is None:
-        _idle(pair)
-        assert not pair.target_reports
-        assert pair.target.kvcr.query((_KEY,)) == [(QueryStatus.MISS, None)]
-    else:
+    if copied:
         pair.until(lambda: pair.target_reports)
         assert pair.target_reports[-1].status is HintStatus.COMPLETED
         assert pair.target.kvcr.query((_KEY,)) == [hit]
+    else:
+        # Wait for the gate's verdict on the source, not for idleness.
+        pair.until(lambda: list(pair.gate._peers.values()) == [False])
         _idle(pair)
+        assert not pair.target_reports
+        assert pair.target.kvcr.query((_KEY,)) == [(QueryStatus.MISS, None)]
+    _idle(pair)
     # A copy: the source keeps its block.
     assert pair.source.kvcr.query((_KEY,)) == [hit]
 
