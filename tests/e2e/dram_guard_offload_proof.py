@@ -17,7 +17,8 @@ Rows:
       fetching every hash from the Guard gets exactly the moved blocks, each
       with sha256 equal to the staged pattern; every moved block is gone from
       the worker and published as removed (the source drops after
-      write_accepted); the worker's resident count falls at least once.
+      write_accepted); the worker ends holding exactly the blocks it did not
+      move (resident_end == deposits - moved).
   S2  Guard unreachable (an endpoint nothing listens on), same load, against an
       offload-off control. Pass: all deposits complete in both; deposit P90 at
       most max(1.2x control P90, control P90 + 5 ms); removed (DROP) counts
@@ -486,7 +487,7 @@ def _proof(run, rows: dict, out: dict) -> None:
         and intact
         and observed["moved_removed"]
         and not observed["moved_still_resident"]
-        and any(after < before for before, after in zip(history, history[1:])),
+        and len(s1["resident_end"]) == COUNT - len(moved),
         observed,
         [s1_log, consumer_log, service_log],
     )
