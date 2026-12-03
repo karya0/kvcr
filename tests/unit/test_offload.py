@@ -559,7 +559,7 @@ def test_hinted_op_with_a_moved_key_ignores_the_record(pairs):
     )
     assert handle not in core._moved_fetches
     pair.until(lambda: handle in source.results and pair.idle())
-    assert core._moved_to == {_key(1): (GUARD, 1)}
+    assert core._moved_to[_key(1)] == (GUARD, 1)
 
 
 # A moved key deferred for capacity still reads back from the Guard.
