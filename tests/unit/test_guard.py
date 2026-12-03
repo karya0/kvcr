@@ -11,6 +11,7 @@ import select
 import signal
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
@@ -745,20 +746,62 @@ def test_configured_inventory_sink_appends_json_lines(
     keys = (BlockKey(b"\x01"), BlockKey(b"\x02"), BlockKey(b"\x03"))
     sink(InventoryEvent(keys, CacheTier.LOCAL_G2, False, (7, b"\xab", None)))
     sink(InventoryEvent(keys[:1], CacheTier.LOCAL_G2, True))
+    guard._close_inventory_sink()
     lines = [msgspec.json.decode(line) for line in path.read_text().splitlines()]
     assert lines == [
         {
+            "guard_index": 0,
             "keys": ["01", "02", "03"],
             "tier": "DRAM",
             "removed": False,
             "block_hashes": [7, "ab", None],
         },
-        {"keys": ["01"], "tier": "DRAM", "removed": True, "block_hashes": None},
+        {
+            "guard_index": 0,
+            "keys": ["01"],
+            "tier": "DRAM",
+            "removed": True,
+            "block_hashes": None,
+        },
     ]
-    # A sink that cannot write logs and returns; it never raises into the core.
-    path.unlink()
+
+
+def test_inventory_sink_open_failure_is_logged_not_raised(tmp_path, caplog) -> None:
+    caplog.set_level(logging.WARNING, logger="kvcr.service.guard")
+    path = tmp_path / "dir"
     path.mkdir()
-    sink(InventoryEvent(keys[:1], CacheTier.LOCAL_G2, False))
+    sink = guard_module._JsonlInventorySink(str(path), 3)
+    sink(InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False))
+    sink.close()
+    assert sink.failed == 1
+    assert any("cannot open" in message for message in caplog.messages)
+
+
+def test_unavailable_inventory_writer_cannot_stall_the_caller(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    caplog.set_level(logging.WARNING, logger="kvcr.service.guard")
+    release = threading.Event()
+    real_open = open
+
+    def blocking_open(*args, **kwargs):
+        release.wait(10)
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(guard_module, "open", blocking_open, raising=False)
+    monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 4)
+    path = tmp_path / "inventory.jsonl"
+    sink = guard_module._JsonlInventorySink(str(path), 0)
+    event = InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False)
+    started = time.monotonic()
+    for _ in range(10):
+        sink(event)
+    assert time.monotonic() - started < 1.0
+    assert sink.dropped == 6
+    assert any("sink full" in message for message in caplog.messages)
+    release.set()
+    sink.close()
+    assert len(path.read_text().splitlines()) == 4
 
 
 @pytest.mark.parametrize(

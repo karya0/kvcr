@@ -65,31 +65,96 @@ _RECOVERY_CAPACITY_ERRORS = (errno.ENOSPC, errno.EDQUOT, errno.ENOMEM)
 _Lease = PidfdLiveness
 
 
-def _jsonl_inventory_sink(path: str) -> Callable[[InventoryEvent], None]:
-    """Append each event as one JSON line (keys and bytes hashes as hex).
+_SINK_QUEUE_MAX = 4096
+_SINK_LOG_INTERVAL_SECONDS = 10.0
 
-    A test aid: runs inline in the core, so it never raises into it.
+
+class _JsonlInventorySink:
+    """Append each inventory event as one JSON line (keys and bytes hashes as hex).
+
+    A test aid. The callback runs on the Guard owner thread under the core's
+    lock, so it only does a bounded non-blocking enqueue; a daemon thread owns
+    the file, so a FIFO without a reader or a stalled filesystem cannot stall
+    the Guard. Events that do not fit the queue are counted and dropped.
     """
 
-    def sink(event: InventoryEvent) -> None:
-        try:
-            hashes = event.block_hashes
-            line = json.dumps(
-                {
-                    "keys": [key.hex() for key in event.keys],
-                    "tier": event.tier.value,
-                    "removed": event.removed,
-                    "block_hashes": None
-                    if hashes is None
-                    else [h.hex() if isinstance(h, bytes) else h for h in hashes],
-                }
-            )
-            with open(path, "a", encoding="utf-8") as file:
-                file.write(line + "\n")
-        except Exception:
-            logger.warning("KVCR Guard inventory sink failed: %s", path, exc_info=True)
+    def __init__(self, path: str, guard_index: int) -> None:
+        self._path = path
+        self._guard_index = guard_index
+        self._queue: queue.Queue[InventoryEvent] = queue.Queue(_SINK_QUEUE_MAX)
+        self._stop = threading.Event()
+        self._last_log = float("-inf")
+        self.dropped = 0
+        self.failed = 0
+        self._thread = threading.Thread(
+            target=self._run, name=f"kvcr-inventory-sink-{guard_index}", daemon=True
+        )
+        self._thread.start()
 
-    return sink
+    def __call__(self, event: InventoryEvent) -> None:
+        try:
+            self._queue.put_nowait(event)
+        except queue.Full:
+            self.dropped += 1
+            self._log(
+                "KVCR Guard inventory sink queue full; dropped %d events", self.dropped
+            )
+
+    def close(self) -> None:
+        """Stop the writer after it drains what is queued; never waits on a
+        wedged writer for more than a second (it is a daemon thread).
+        """
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+
+    def _log(self, message: str, *args: object) -> None:
+        now = time.monotonic()
+        if now - self._last_log >= _SINK_LOG_INTERVAL_SECONDS:
+            self._last_log = now
+            logger.warning(message, *args)
+
+    def _run(self) -> None:
+        file = None
+        try:
+            try:
+                file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
+            except OSError as error:
+                self._log(
+                    "KVCR Guard inventory sink cannot open %s: %s", self._path, error
+                )
+            while True:
+                try:
+                    event = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    if self._stop.is_set():
+                        return
+                    continue
+                if file is None:
+                    self.failed += 1
+                    continue
+                try:
+                    file.write(self._line(event) + "\n")
+                    file.flush()
+                except Exception as error:  # noqa: BLE001 - keep draining
+                    self.failed += 1
+                    self._log("KVCR Guard inventory sink write failed: %s", error)
+        finally:
+            if file is not None:
+                file.close()
+
+    def _line(self, event: InventoryEvent) -> str:
+        hashes = event.block_hashes
+        return json.dumps(
+            {
+                "guard_index": self._guard_index,
+                "keys": [key.hex() for key in event.keys],
+                "tier": event.tier.value,
+                "removed": event.removed,
+                "block_hashes": None
+                if hashes is None
+                else [h.hex() if isinstance(h, bytes) else h for h in hashes],
+            }
+        )
 
 
 class _PoolLease:
@@ -456,9 +521,9 @@ class _Guard:
         self._last_heartbeat: float | None = None
         self._heartbeat_timeout = heartbeat_timeout_seconds
         self._startup_timeout = startup_timeout_seconds
-        self._inventory_sink = None
+        self._inventory_sink: _JsonlInventorySink | None = None
         if inventory_sink_path is not None:
-            self._inventory_sink = _jsonl_inventory_sink(inventory_sink_path)
+            self._inventory_sink = _JsonlInventorySink(inventory_sink_path, guard_index)
         # Identity of the lease whose fencing failure has been logged: the actor
         # retries every millisecond, and one warning per lease is enough.
         self._fence_failed: object | None = None
@@ -1164,6 +1229,7 @@ class _Guard:
             self._close_control,
             self._recovery.close,
             self._pool_lease.close,
+            self._close_inventory_sink,
         ):
             try:
                 give_back()
@@ -1171,6 +1237,10 @@ class _Guard:
                 failure = failure or error
         if failure is not None:
             raise failure
+
+    def _close_inventory_sink(self) -> None:
+        if self._inventory_sink is not None:
+            self._inventory_sink.close()
 
     @staticmethod
     def _close_core(core: _KVCRCore) -> None:
