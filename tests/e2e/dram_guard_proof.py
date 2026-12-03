@@ -23,21 +23,20 @@ Rows (Phase 1 rows of research/dram-guard/phase1-outcome-table.md):
   1  kvcr-service + claim stub; the stub exits and the Guard promotes:
      ``KVCR_EVENT guard_promoted ... recovered_blocks=0``.
   2  a source KVCR deposits N blocks with a per-block pattern; sha256 per block.
-  3  EXPECTED_GAP_ITEM2: the source gets a kv.move hint naming the Guard as
-     destination; the Guard pulls (it sends start_write to the source). On main the
-     promoted Guard's control channel has endpoint=None (control_channels.py:226),
-     so remote_fw_dram.py:779-782/:940-943 omit its sender endpoint: the Guard as a
-     write destination is expected to fail until Next item 2.
+  3  the source gets a kv.move hint naming the Guard as destination; the Guard
+     pulls (it sends start_write to the source). Build-host run1 showed the
+     promoted Guard with a bound control endpoint (control=127.0.0.1:<port>,
+     from the claim's control_bind), so this is an ordinary PASS/FAIL row.
   4  a consumer KVCR pulls the N blocks from the Guard (kv.fetch hint + deliver into
-     its own buffer); sha256 compared with step 2. The blocks get there only through
-     row 3, so while row 3 has not passed this row is reported as gap-dependent.
+     its own buffer); sha256 compared with step 2, and the Guard's log must show
+     it serving >= N blocks. The blocks get there only through row 3: when row 3
+     fails row 4 is FAIL or BLOCKED; both count as non-pass.
   5, 5a, 5b  DROPPED (restart survival: kill -9 the service, restart, re-claim):
      not in scope, Kapil decision 2026-12-03T01:06Z.
 
 The driver measures. A refusal, a missing start_write or recovered_blocks != 0 is
-recorded in its row and is not worked around (no change under src/). A row marked
-EXPECTED_GAP_ITEM2 that fails is reported apart and is not a regression; one that
-passes is reported as GAP_CLOSED (unexpected on this base).
+recorded in its row and is not worked around (no change under src/). Any row that
+is not PASS (FAIL, NOT_RUN, BLOCKED) makes the exit status 1.
 
 Real: kvcr.service.server.main in its own process (Guard with a real NIXL agent);
 the claim stub (KVCRClient.claim, its own process); source and consumer (public
@@ -67,12 +66,11 @@ POOL_BYTES = 256 << 20  # the service's one pool (--pool-sizes-gb 0.25)
 LAYOUT = [("", BLOCK)]  # the claim's pool layout: one pool, as the service has
 DIGEST = "01" * 32
 GUARD_INDEX = 0
-IMAGE = (
+IMAGE = (  # an input recorded as given, not proven by this driver
     "nvcr.io/0980761089281446/kapila-dev@sha256:"
     "03b4bf94e4b224715986bc80265b9c5820ad16e4fcfb5f334c5ab37b6defa3eb"
 )
 MOVE_ACTION = "dgp-move"
-BASE = "a73517d (origin/pr-210 = #210 on main aba351d)"
 
 PROMOTED = re.compile(
     r"KVCR_EVENT guard_promoted .*recovered_blocks=(\d+) .*control=(\S+)"
@@ -84,11 +82,6 @@ HINT_RESULT = re.compile(
 SOURCE_WRITE = re.compile(r"KVCR_EVENT source_transfer_requested .*blocks=(\d+)")
 TARGET_PULL = re.compile(r"KVCR_EVENT target_transfer_started .*blocks=(\d+)")
 
-# A row that needs the promoted Guard as a write destination: expected to fail on
-# this base until Next item 2 binds the Guard's control endpoint. Its failure is
-# reported apart and is not a regression.
-EXPECTED_GAP_ITEM2 = "EXPECTED_GAP_ITEM2"
-
 ROWS = {  # step -> (name, pass check, expectation), as in phase1-outcome-table.md
     "1": (
         "kvcr-service + claim stub (KVCRClient.claim, exit unreleased)",
@@ -97,18 +90,19 @@ ROWS = {  # step -> (name, pass check, expectation), as in phase1-outcome-table.
     ),
     "2": (
         "source KVCR deposits N patterned blocks",
-        "N blocks written, per-block sha256 recorded",
+        "N blocks resident; resident blocks read back into a cleared buffer "
+        "have sha256 equal to the pattern",
         None,
     ),
     "3": (
         "kv.move via a test key adapter (Guard as write destination)",
         "Guard start_write observed for N blocks",
-        EXPECTED_GAP_ITEM2,
+        None,
     ),
     "4": (
         "consumer KVCR fetches from Guard",
         "N blocks fetched, sha256 equal to step 2",
-        None,  # gap-dependent while row 3 has not passed (_status)
+        None,
     ),
 }
 DROPPED = {  # Phase 1 rows not run on this base
@@ -339,6 +333,14 @@ def _source(port: int, count: int, work: Path) -> int:
         for i in range(count)
     ]
     statuses = kvcr.query(keys)
+    # Read the resident blocks back: clear the staging buffer, deliver the blocks
+    # from KVCR's local DRAM into it, and hash what arrived.
+    ctypes.memset(staging, 0, len(staging))
+    back = _wait_op(kvcr, kvcr.deliver(refs), 120)
+    readback = [
+        _sha(ctypes.string_at(ctypes.addressof(staging) + i * BLOCK, BLOCK))
+        for i in range(count)
+    ]
     _emit(
         "DEPOSITED",
         {
@@ -347,6 +349,9 @@ def _source(port: int, count: int, work: Path) -> int:
             "reasons": sorted({str(r.reason) for r in (results or {}).values()}),
             "resident": sum(s[0].name == "HIT" for s in statuses),
             "sha256": staged,
+            "readback_completed": back is not None,
+            "readback_success": sum(r.success for r in (back or {}).values()),
+            "readback_sha256": readback,
             "seconds": round(time.time() - started, 3),
         },
     )
@@ -628,18 +633,40 @@ def _row(step: str, passed: bool, observed, evidence) -> dict:
 
 
 def _status(step: str, rows: dict) -> str:
-    """PASS / FAIL / NOT_RUN, or the gap statuses that are not regressions."""
+    """PASS / FAIL / NOT_RUN / BLOCKED; every non-PASS counts toward exit 1."""
     row = rows[step]
-    gap = row["expectation"] == EXPECTED_GAP_ITEM2
     if row["pass"]:
-        return "GAP_CLOSED" if gap else "PASS"  # GAP_CLOSED: unexpected here
+        return "PASS"
     if not row["ran"]:
+        if step == "4" and rows["3"]["ran"] and not rows["3"]["pass"]:
+            return "BLOCKED"  # row 3 moved nothing in
         return "NOT_RUN"
-    if gap:
-        return EXPECTED_GAP_ITEM2
-    if step == "4" and rows["3"]["ran"] and not rows["3"]["pass"]:
-        return f"{EXPECTED_GAP_ITEM2}(depends_on_3)"  # nothing was moved in
     return "FAIL"
+
+
+def _source_commit(override: str | None) -> str:
+    """The HEAD of the source tree that ran (git, else .git/HEAD and its ref)."""
+    if override:
+        return override
+    root = SCRIPT.parents[2]
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        head = (root / ".git" / "HEAD").read_text().strip()
+        if head.startswith("ref: "):
+            return (root / ".git" / head[5:]).read_text().strip()
+        return head
+    except OSError:
+        return "unknown"
 
 
 def _hint_results(path: Path, action: str) -> list[dict]:
@@ -730,13 +757,16 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
         "2",
         deposited["success"] == n
         and deposited["resident"] == n
-        and deposited["sha256"] == expected,
+        and deposited["readback_success"] == n
+        and deposited["readback_sha256"] == expected,
         {
             "success": deposited["success"],
             "resident": deposited["resident"],
             "reasons": deposited["reasons"],
-            "sha256_equal_pattern": deposited["sha256"] == expected,
-            "sha256": deposited["sha256"],
+            "staged_sha256_equal_pattern": deposited["sha256"] == expected,
+            "readback_success": deposited["readback_success"],
+            "readback_sha256_equal_pattern": deposited["readback_sha256"] == expected,
+            "readback_sha256": deposited["readback_sha256"],
         },
         source_log,
     )
@@ -818,14 +848,15 @@ def _proof(run: _Run, rows: dict, out: dict) -> None:
         f"[4] consumer-1: success {fetched['success']}/{n}, sha256 equal "
         f"{sum(equal)}/{n}, statuses {sorted(set(map(str, fetched['statuses'])))}"
     )
+    served = _served(service_log, "dgp-consumer-1")
     rows["4"] = _row(
         "4",
-        fetched["success"] == n and all(equal),
+        fetched["success"] == n and all(equal) and served >= n,
         {
             "success": fetched["success"],
             "sha256_equal": sum(equal),
             "statuses": sorted(set(map(str, fetched["statuses"]))),
-            "guard_log_served_blocks": _served(service_log, "dgp-consumer-1"),
+            "guard_log_served_blocks": served,
             "after_step3_pass": rows["3"]["pass"],
         },
         [consumer_log, service_log],
@@ -853,6 +884,7 @@ def main() -> int:
     parser.add_argument("--logdir", type=Path, required=True, help="logs, created")
     parser.add_argument("--blocks", type=int, default=16, help="N")
     parser.add_argument("--timeout-s", type=float, default=180, help="per wait")
+    parser.add_argument("--source-commit", help="source HEAD if git is unavailable")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Linux only: memfd, pidfd and /proc")
@@ -862,10 +894,13 @@ def main() -> int:
     args.logdir.mkdir(parents=True, exist_ok=True)
     log = args.logdir / "driver.log"
     sys.path.insert(0, str(SRC))
+    import kvcr
+
+    commit = _source_commit(args.source_commit)
     _say(
         log,
-        f"dram guard proof (main): base {BASE}, N={args.blocks} block={BLOCK} "
-        f"pool={POOL_BYTES} "
+        f"dram guard proof (main): source {commit}, kvcr {kvcr.__file__}, "
+        f"N={args.blocks} block={BLOCK} pool={POOL_BYTES} "
         f"workdir {args.workdir}, python {sys.executable}, "
         f"UCX_TLS={os.environ.get('UCX_TLS')!r}",
     )
@@ -873,9 +908,15 @@ def main() -> int:
     rows: dict[str, dict] = {}
     out: dict = {}
     error = None
+
+    def _terminate(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")  # so finally stops the service
+
+    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGINT, _terminate)
     try:
         _proof(run, rows, out)
-    except Exception as failure:  # noqa: BLE001 - recorded, then cleaned up
+    except (Exception, KeyboardInterrupt) as failure:  # noqa: BLE001 - recorded, then cleaned up
         error = f"{type(failure).__name__}: {failure}"
         run.say(f"driver stopped: {error}")
     finally:
@@ -891,24 +932,21 @@ def main() -> int:
         for step in ROWS:
             rows[step]["status"] = _status(step, rows)
         statuses = {step: rows[step]["status"] for step in ROWS}
-        regressions = [s for s, v in statuses.items() if v in ("FAIL", "NOT_RUN")]
+        regressions = [s for s, v in statuses.items() if v != "PASS"]
         report = {
-            "base": BASE,
+            "source_commit": commit,
+            "kvcr_file": kvcr.__file__,
             "n_blocks": args.blocks,
             "block_bytes": BLOCK,
             "pool_bytes": POOL_BYTES,
             "rows": [rows[step] for step in ROWS],
             "statuses": statuses,
             "regressions": regressions,
-            "expected_gaps_item2": [
-                s for s, v in statuses.items() if v.startswith(EXPECTED_GAP_ITEM2)
-            ],
-            "gap_closed": [s for s, v in statuses.items() if v == "GAP_CLOSED"],
             "dropped_rows": DROPPED,
             "guard_endpoint": out.get("guard_endpoint"),
             "times_wall": run.times,
             "driver_error": error,
-            "image": IMAGE,
+            "image_as_given": IMAGE,
         }
         result = args.logdir / "dram-guard-proof.json"
         result.write_text(json.dumps(report, indent=2) + "\n")
