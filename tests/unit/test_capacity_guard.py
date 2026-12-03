@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Capacity-only Guard: lazy layout from the first writer, the R1 ack."""
+
+import json
+from unittest.mock import Mock
+
+import msgspec
+import pytest
+from _kvcr_test_utils import _record_hint_results
+from test_guard import _TEST_SPEC, _fake_attachment, _Journal
+from test_hints_fetch import _KEY, _envelope, _idle, _independent, _PrefixAdapter
+from test_kvcr_remote_target import _Pair
+
+from kvcr.backends.remote_ops import (
+    _FetchGroup,
+    _KeysToFetch,
+    _StartWrite,
+    _TargetMetadata,
+)
+from kvcr.hints.results import HintStatus
+from kvcr.runtime.control_channels import KVCRServiceError
+from kvcr.service import guard as guard_module
+from kvcr.service import server
+from kvcr.service.guard import (
+    _FirstWriterGate,
+    _Guard,
+    _JsonlInventorySink,
+    _Phase,
+)
+from kvcr.types import CacheTier, QueryStatus
+
+_LAYOUT = [("", 16)]
+_DIGEST = "model-a"
+
+
+def _request(
+    endpoint="tcp://w1:1",
+    incarnation="i1",
+    layouts=_LAYOUT,
+    digest=_DIGEST,
+) -> bytes:
+    return msgspec.msgpack.encode(
+        _KeysToFetch(
+            action_id="a",
+            message_id="m",
+            move=False,
+            groups=(_FetchGroup((b"k",), (1,), ("",), (16,)),),
+            sender_control_endpoint=endpoint,
+            sender_incarnation=incarnation,
+            pool_layouts=layouts,
+            compatibility_digest=digest,
+        )
+    )
+
+
+_START_WRITE = msgspec.msgpack.encode(
+    _StartWrite(op_handle=1, remaining_timeout_ms=1.0, keys=(), dst_descriptors=())
+)
+_METADATA = msgspec.msgpack.encode(_TargetMetadata())
+
+
+class _Channel:
+    endpoint = "tcp://guard:7"
+
+    def __init__(self):
+        self.incoming: list[bytes] = []
+        self.initialized = 0
+        self.closed = False
+
+    def initialize(self):
+        self.initialized += 1
+
+    def recv(self):
+        incoming, self.incoming = self.incoming, []
+        return [(message, 0.0) for message in incoming]
+
+    def wait_for_input(self, wake_fd, timeout):
+        return False
+
+    def close(self):
+        self.closed = True
+
+
+def _capacity_guard(advertise="guard") -> _Guard:
+    return _Guard(
+        _TEST_SPEC,
+        None,
+        compatibility_digest=None,
+        pool_sizes_bytes=(_TEST_SPEC.data_bytes,),
+        control=("0.0.0.0", 7, advertise),
+    )
+
+
+@pytest.fixture
+def capacity(monkeypatch):
+    """A capacity-only Guard with a fake channel and a mocked core, no thread."""
+    core = Mock(_block_record_map={})
+    monkeypatch.setattr("kvcr.service.guard._KVCRCore", Mock(return_value=core))
+    guard = _capacity_guard()
+    channel = _Channel()
+    guard._gate = _FirstWriterGate(channel)
+    guard._gate.initialize()
+    guard._control = guard._gate
+    guard._recovery.attachment = _fake_attachment()
+    guard._recovery._journal = _Journal()
+    guard.channel, guard.mock_core = channel, core
+    return guard
+
+
+def _deliver(guard, *messages):
+    guard.channel.incoming.extend(messages)
+    guard._poll()
+
+
+def _read(guard):
+    return [message for message, _ in guard._gate.recv()]
+
+
+def test_l1_first_write_configures_and_is_the_cores_first_read(capacity):
+    _deliver(capacity, _request())
+    assert capacity._failure is None and capacity._serving
+    assert capacity._configured.pool_layouts == _LAYOUT
+    assert capacity._recovery._compatibility_digest == _DIGEST
+    capacity.mock_core.start.assert_called_once_with()
+    assert capacity._phase is _Phase.STANDBY
+    # The core's control is the gate, and the held request is its first read.
+    bindings = guard_module._KVCRCore.call_args.args[1]
+    assert bindings.framework_control is capacity._gate
+    capacity._gate.initialize()  # the core's own initialize does not rebind
+    assert capacity.channel.initialized == 1
+    assert _read(capacity) == [_request()]
+
+
+@pytest.mark.parametrize(
+    "late",
+    [
+        _request("tcp://w2:1", layouts=[("", 32)]),
+        _request("tcp://w2:1", layouts=[("", 16), ("b", 16)]),
+    ],
+    ids=["block_size", "pool_count"],
+)
+def test_l2_mismatched_writer_is_dropped_and_the_guard_lives(capacity, late):
+    _deliver(capacity, _request())
+    _read(capacity)
+    capacity.channel.incoming.append(late)
+    assert _read(capacity) == []
+    assert capacity._failure is None
+    # An unusable first layout configures nothing and kills nothing.
+    other = _capacity_guard(advertise=None)
+    assert other._gate.endpoint is None  # no advertise host: reflected routes
+    other._gate = _FirstWriterGate(_Channel())
+    other._gate._channel.incoming.append(late)
+    assert not other._gate.take_first_writer(other._layout_fits)
+
+
+def test_l3_two_first_writes_have_one_winner(capacity):
+    first = _request("tcp://w1:1")
+    second = _request("tcp://w2:1", layouts=[("", 32)])
+    _deliver(capacity, first, second)
+    assert capacity._configured.pool_layouts == _LAYOUT
+    capacity.mock_core.start.assert_called_once_with()
+    assert _read(capacity) == [first]
+
+
+def test_l4_pre_init_messages_are_dropped(capacity):
+    unlabelled = _request("tcp://w0:1", layouts=None, digest=None)
+    _deliver(capacity, _START_WRITE, _METADATA, unlabelled)
+    assert capacity._core is None and not capacity._serving
+    assert capacity._failure is None
+    _deliver(capacity, _request())
+    # Only the first writer survives; nothing from before it is replayed.
+    assert _read(capacity) == [_request()]
+    # After setup other messages pass untouched (consumers, fetch-back).
+    capacity.channel.incoming.extend([_START_WRITE, _METADATA])
+    assert _read(capacity) == [_START_WRITE, _METADATA]
+    # The peer dropped before setup was not remembered: it may still pass.
+    capacity.channel.incoming.append(_request("tcp://w0:1"))
+    assert len(_read(capacity)) == 1
+
+
+def test_d1_wrong_digest_is_refused_once_and_the_guard_lives(capacity):
+    _deliver(capacity, _request())
+    _read(capacity)
+    wrong = _request("tcp://w2:1", digest="model-b")
+    capacity.channel.incoming.append(wrong)
+    assert _read(capacity) == []
+    # Refusal is remembered for the peer, even if it later sends the right one.
+    capacity.channel.incoming.append(_request("tcp://w2:1"))
+    assert _read(capacity) == []
+    assert capacity._failure is None
+
+
+def test_d2_restarted_peer_revalidates_and_checked_peers_pass(capacity):
+    _deliver(capacity, _request())
+    _read(capacity)
+    # Checked once: the same peer passes without the fields.
+    bare = _request(layouts=None, digest=None)
+    capacity.channel.incoming.append(bare)
+    assert _read(capacity) == [bare]
+    # A new incarnation at the same endpoint is checked again.
+    restarted_bare = _request(incarnation="i2", layouts=None, digest=None)
+    restarted_wrong = _request(incarnation="i2", digest="model-b")
+    capacity.channel.incoming.extend([restarted_bare, restarted_wrong])
+    assert _read(capacity) == []
+    capacity.channel.incoming.append(_request(incarnation="i3"))
+    assert len(_read(capacity)) == 1
+
+
+def test_capacity_guard_refuses_claims(capacity):
+    with pytest.raises(KVCRServiceError, match="capacity only"):
+        capacity._reserve_claim()
+
+
+def test_capacity_flags_parse_and_conflicts_fail(capsys):
+    base = ["--socket-path", "s", "--pool-dir", "p", "--pool-sizes-gb", "1"]
+    args = server._parse_args(
+        [*base, "--guard-count", "1", "--control-port", "7",
+         "--control-advertise-host", "10.0.0.1"]
+    )  # fmt: skip
+    assert (args.control_host, args.control_port, args.control_advertise_host) == (
+        "0.0.0.0",
+        7,
+        "10.0.0.1",
+    )
+    assert args.compatibility_digest is None
+    for bad in (
+        [*base, "--guard-count", "1"],
+        [*base, "--guard-count", "2", "--control-port", "7"],
+        [*base, "--guard-count", "1", "--control-port", "7",
+         "--compatibility-digest", "d"],
+    ):  # fmt: skip
+        with pytest.raises(SystemExit):
+            server._parse_args(bad)
+
+
+@pytest.fixture
+def guard_pair(monkeypatch):
+    """A worker (source) and a capacity-only Guard's core (target) whose control
+    goes through an already-configured gate."""
+    pair = _Pair()
+    pair.source.kvcr._core._key_adapter = _PrefixAdapter()
+    pair.source.deposit(_KEY)
+    gate = _FirstWriterGate(pair.target.control)
+    gate._initialized = True
+    gate.pool_layouts, gate.compatibility_digest = _LAYOUT, _DIGEST
+    target = pair.target.kvcr._core
+    target._remote_fw_dram._control = target.framework_control = gate
+    pair.target_reports = _record_hint_results(monkeypatch, pair.target.kvcr)
+    return pair
+
+
+def _set_digest(pair, digest):
+    remote = pair.source.kvcr._core._remote_fw_dram
+    remote._options = msgspec.structs.replace(
+        remote._options, compatibility_digest=digest
+    )
+
+
+@pytest.mark.parametrize("digest", [_DIGEST, None])
+def test_prefetch_copies_to_the_guard_only_from_a_digest_source(guard_pair, digest):
+    pair = guard_pair
+    _set_digest(pair, digest)
+    pair.source.agent.state = "DONE"
+    hint = _independent("action", pair.target.control.endpoint, (123,), "kv.prefetch")
+    pair.source.kvcr.submit_hint(_envelope(hint))
+    hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    if digest is None:
+        _idle(pair)
+        assert not pair.target_reports
+        assert pair.target.kvcr.query((_KEY,)) == [(QueryStatus.MISS, None)]
+    else:
+        pair.until(lambda: pair.target_reports)
+        assert pair.target_reports[-1].status is HintStatus.COMPLETED
+        assert pair.target.kvcr.query((_KEY,)) == [hit]
+        _idle(pair)
+    # A copy: the source keeps its block.
+    assert pair.source.kvcr.query((_KEY,)) == [hit]
+
+
+def test_completed_prefetch_emits_an_r1_ack_line(guard_pair, tmp_path):
+    pair = guard_pair
+    _set_digest(pair, _DIGEST)
+    path = tmp_path / "inventory.jsonl"
+    sink = _JsonlInventorySink(str(path), 0)
+    pair.target.kvcr._core._hint_ack_sink = sink.ack
+    pair.source.agent.state = "DONE"
+    hint = _independent(
+        "action", pair.target.control.endpoint, (123, 999), "kv.prefetch"
+    )
+    pair.source.kvcr.submit_hint(_envelope(hint))
+    pair.until(lambda: pair.target_reports)
+    _idle(pair)
+    sink.close()
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [
+        {
+            "guard_index": 0,
+            "kind": "hint_completed",
+            "action_type": "kv.prefetch",
+            "action_id": "action",
+            "message_id": "m1",
+            # 999 never resolved at the source, so it never reached the Guard.
+            "block_hashes": [123],
+        }
+    ]
