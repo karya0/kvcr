@@ -287,6 +287,9 @@ def test_remote_target_sends_one_move_built_from_keys():
     assert message.groups == expected
     assert message.sender_control_endpoint == worker.control.endpoint
     assert message.sender_incarnation
+    # One fresh id per batch, kept for each of its keys.
+    assert isinstance(message.move_id, int)
+    assert {sent.move_id for sent in target._sent.values()} == {message.move_id}
 
 
 # U6
@@ -444,7 +447,8 @@ def test_failed_fetch_back_clears_the_moved_to_entry(pairs):
     target.agent.state = "DONE"
     handle = source.kvcr.fetch([_key(1)])
     pair.until(lambda: handle in source.results and pair.idle())
-    assert not source.results.pop(handle)[_key(1)].success
+    result = source.results.pop(handle)[_key(1)]
+    assert not result.success and result.reason == "not_resident"
     assert _key(1) not in source.kvcr._core._moved_to
     assert source.kvcr.query([_key(1)]) == [_MISS]
 
@@ -472,52 +476,337 @@ def _start(core, target, keys, deadline):
         return target.start(keys, deadline)
 
 
-# F1: a late move_finished still records; the sent entry is not pruned by time.
-def test_late_move_finished_after_the_deadline_still_records():
-    worker = _Worker(slots=8, watermark=0)
-    core, target = _locked_target(worker, [1, 2])
-    assert _start(core, target, [_key(1)], 6.0) == [_key(1)]
-    worker.now = 7.0  # past the deadline; a later start does not drop the entry
-    assert _start(core, target, [_key(2)], 13.0) == [_key(2)]
-    target._move_finished((_key(1),), (), GUARD)
-    assert target.moved_to == {_key(1): (GUARD, 1)}
-    assert target.poll() == [(_key(1), True)]
+def _hold_moves(monkeypatch, worker) -> list[bytes]:
+    """Keep the worker's keys_to_fetch requests from reaching the Guard."""
+    held, send = [], worker.control.send
+
+    def hold(endpoint, raw):
+        if _decode_control_message(raw)["type"] == "keys_to_fetch":
+            held.append(raw)
+            return True
+        return send(endpoint, raw)
+
+    monkeypatch.setattr(worker.control, "send", hold)
+    return held
 
 
-# F1: expired but unfinished moves keep counting, so a stalled Guard gets no more.
+def _spy_admissions(core) -> list:
+    """Record each source-pin admission as (move_id, keys, admitted)."""
+    calls, sources = [], core._remote_fw_dram._sources
+    admit = sources.admit_move
+
+    def spy(move_id, keys):
+        admitted = admit(move_id, keys)
+        calls.append((move_id, set(keys), admitted))
+        return admitted
+
+    sources.admit_move = spy
+    return calls
+
+
+def _move_id(raw: bytes) -> int:
+    return msgspec.msgpack.decode(raw, type=_KeysToFetch).move_id
+
+
+def _start_writes_for(peer, key) -> int:
+    return sum(
+        (message := _decode_control_message(raw))["type"] == "start_write"
+        and bytes(key) in message["keys"]
+        for _, raw in peer.control.sent
+    )
+
+
+# T7 (F1): a move the source pin admitted before the deadline records, even
+# when it finishes after it; a later start keeps its entry.
+def test_move_admitted_before_the_deadline_records_when_it_finishes_late(
+    pairs, monkeypatch
+):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1, 2])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    held, send = [], target.control.send
+
+    def hold_ack(endpoint, raw):
+        if _decode_control_message(raw)["type"] == "write_accepted":
+            held.append(raw)
+            return True
+        return send(endpoint, raw)
+
+    monkeypatch.setattr(target.control, "send", hold_ack)
+    key = _key(1)
+    assert _start(core, remote, [key], 0.5) == [key]
+    source.agent.state = "DONE"
+    pair.until(lambda: held)
+    assert remote._sent[key].started
+    source.now = 0.7  # past the offloader's deadline, inside the write's
+    assert _start(core, remote, [_key(2)], 6.7) == [_key(2)]
+    assert remote._sent[key].started
+    pair.until(lambda: len(held) == 2)
+    source.control.incoming.extend(held)
+    pair.until(lambda: len(remote._outcomes) == 2 and pair.idle())
+    assert sorted(remote.poll()) == [(_key(1), True), (_key(2), True)]
+    assert remote.moved_to[key] == (GUARD, 1)
+    assert source.removed() == {_key(1), _key(2)}
+
+
+# T7 (F1): a start_write that arrives after its batch was abandoned moves nothing.
+def test_start_write_after_abandonment_moves_nothing(pairs, monkeypatch):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    held = _hold_moves(monkeypatch, source)
+    calls = _spy_admissions(core)
+    key = _key(1)
+    assert _start(core, remote, [key], 6.0) == [key]
+    _wait_until(lambda: held)
+    source.now = 6.5  # the offloader has abandoned the batch
+    source.agent.state = "DONE"
+    target.control.incoming.extend(held)
+    pair.until(lambda: calls and pair.idle())
+    assert [admitted for *_, admitted in calls] == [set()]
+    assert source.kvcr.query([key]) == [_HIT]
+    assert source.removed() == set()
+    assert target.kvcr.query([key]) == [_MISS]
+    assert remote.moved_to == {} and remote.poll() == []
+
+
+# F1: started moves keep counting against the bound until they finish.
 def test_stalled_guard_bound_stops_new_starts():
     worker = _Worker(slots=8, watermark=0, max_in_flight=2)
     core, target = _locked_target(worker, [1, 2, 3])
-    assert _start(core, target, [_key(1), _key(2)], 6.0) == [_key(1), _key(2)]
+    keys = [_key(1), _key(2)]
+    assert _start(core, target, keys, 6.0) == keys
+    move_id = target._sent[_key(1)].move_id
+    with core._state_lock:
+        assert target._admit_move(move_id, keys) == set(keys)
+        core._invalidation_handler.submit(keys)  # as the source pin does
     worker.now = 7.0
     assert _start(core, target, [_key(3)], 13.0) == []
-    target._move_finished((_key(1),), (), GUARD)  # the Guard answers, late
+    with core._state_lock:
+        target._move_finished((_key(1),), (), move_id)  # the Guard answers, late
     assert _start(core, target, [_key(3)], 13.0) == [_key(3)]
 
 
-# F2: only a Guard-side failure clears the moved-to record.
-def test_fetch_failure_clears_the_record_only_on_the_source_side():
+# T1 (F1): a Guard stalled over three timeout/backoff cycles moves at most
+# max_in_flight keys once it answers every request it was sent.
+def test_stalled_guard_moves_at_most_max_in_flight_when_it_answers(pairs, monkeypatch):
+    policy = _ScoredPolicy({i: i for i in range(8)})
+    pair = pairs(slots=8, watermark=50, max_in_flight=1, policy=policy)
+    source, target = pair.source, pair.target
+    held = _hold_moves(monkeypatch, source)
+    calls = _spy_admissions(source.kvcr._core)
+    source.store([0, 1, 2, 3, 4, 5])  # 2 free of 8, below the 4-slot watermark
+    offloader = source.kvcr._core._offloader
+    for cycle in range(3):
+        _wait_until(lambda: len(held) == cycle + 1)  # noqa: B023
+        assert offloader.in_flight == 1
+        source.now += 6.0  # the offloader's deadline
+        pair.pump()
+        policy.drop.add(cycle)  # the next batch offers the next key
+        source.now += 1.0  # the backoff
+        pair.pump()
+    _wait_until(lambda: len(held) == 4)
+    assert len({_move_id(raw) for raw in held}) == 4
+    source.agent.state = "DONE"
+    target.control.incoming.extend(held)
+    pair.until(lambda: len(calls) == 4 and offloader.moved == 1 and pair.idle())
+    assert [admitted for *_, admitted in calls] == [set(), set(), set(), {_key(3)}]
+    assert source.removed() == {_key(3)}
+    assert target.kvcr.query([_key(i) for i in range(4)]) == [_MISS] * 3 + [_HIT]
+
+
+# T2 (F1, F4): a key retried under a new id moves only under that id.
+def test_retried_key_moves_only_under_its_current_id(pairs, monkeypatch):
+    pair = pairs(watermark=0, max_in_flight=1)
+    source, target = pair.source, pair.target
+    source.store([3])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    held = _hold_moves(monkeypatch, source)
+    calls = _spy_admissions(core)
+    key = _key(3)
+    assert _start(core, remote, [key], 6.0) == [key]
+    source.now = 7.0  # past the first deadline: the retry is a new batch
+    assert _start(core, remote, [key], 13.0) == [key]
+    _wait_until(lambda: len(held) == 2)
+    old, new = (_move_id(raw) for raw in held)
+    assert old != new
+    source.agent.state = "DONE"
+    target.control.incoming.append(held[0])  # the old id's request, late
+    pair.until(lambda: calls and pair.idle())
+    assert calls == [(old, {key}, set())]
+    assert source.kvcr.query([key]) == [_HIT]
+    assert target.kvcr.query([key]) == [_MISS]
+    target.control.incoming.append(held[1])
+    pair.until(lambda: remote._outcomes and pair.idle())
+    assert calls[1:] == [(new, {key}, {key})]
+    assert remote.poll() == [(key, True)]
+    assert remote.moved_to == {key: (GUARD, 3)}
+    assert source.removed() == {key}
+
+
+# T3 (F1): the record cap applies to finished records, never to live moves.
+def test_record_cap_never_drops_a_live_move(pairs):
+    pair = pairs(watermark=0, max_records=1, max_in_flight=2)
+    source = pair.source
+    source.store([1, 2])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    recorded, record = [], remote._record
+
+    def spy(key, block_hash):
+        recorded.append(key)
+        record(key, block_hash)
+
+    remote._record = spy
+    keys = [_key(1), _key(2)]
+    assert _start(core, remote, keys, 6.0) == keys
+    source.agent.state = "DONE"
+    pair.until(lambda: len(remote._outcomes) == 2 and pair.idle())
+    assert sorted(remote.poll()) == [(key, True) for key in keys]
+    # Each dropped source copy got a record; the cap then kept the newest.
+    assert sorted(recorded) == keys == sorted(source.removed())
+    assert list(remote.moved_to) == recorded[-1:]
+
+
+# T4 (F2, F4): the record is made whatever control endpoint the Guard advertises.
+@pytest.mark.parametrize(
+    "advertised", ["tcp://guard-pod:1", None], ids=["alias", "none"]
+)
+def test_move_records_whatever_the_guard_advertises(pairs, monkeypatch, advertised):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    target.control.endpoint = advertised
+    send = source.control.send
+    # The network routes the configured GUARD endpoint to the Guard.
+    monkeypatch.setattr(
+        source.control,
+        "send",
+        lambda endpoint, raw: send(advertised if endpoint == GUARD else endpoint, raw),
+    )
+    source.store([3])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    key = _key(3)
+    assert _start(core, remote, [key], 6.0) == [key]
+    source.agent.state = "DONE"
+    pair.until(lambda: remote._outcomes and pair.idle())
+    assert remote.poll() == [(key, True)]
+    assert remote.moved_to == {key: (GUARD, 3)}
+    assert source.removed() == {key}
+    assert target.kvcr.query([key]) == [_HIT]
+
+
+# T5 (F1): a key the source pin admitted but prepare left out is released as
+# failed, freeing its slot.
+def test_admitted_key_left_out_at_prepare_is_released_as_failed(pairs, monkeypatch):
+    pair = pairs(watermark=0, max_in_flight=1)
+    source = pair.source
+    source.store([1, 2])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    key = _key(1)
+    claim, missed = core._claim_local_dram_sources, []
+
+    def claim_once(op_id, keys, **options):
+        if op_id[0] == "source" and key in keys and not missed:
+            missed.append(op_id)
+            return {}
+        return claim(op_id, keys, **options)
+
+    monkeypatch.setattr(core, "_claim_local_dram_sources", claim_once)
+    assert _start(core, remote, [key], 6.0) == [key]
+    source.agent.state = "DONE"
+    pair.until(lambda: missed and pair.idle())
+    assert remote._sent[key].started
+    assert source.kvcr.query([key]) == [_HIT]
+    assert _start(core, remote, [_key(2)], 6.0) == [_key(2)]  # offload resumes
+    assert key not in remote._sent
+    assert remote.poll() == [(key, False)]
+
+
+# F2: only the Guard answering not_resident clears the moved-to record.
+def test_fetch_failure_clears_the_record_only_when_not_resident():
     worker = _Worker(slots=8, watermark=0)
     core = worker.kvcr._core
-    core._moved_to[_key(1)] = (GUARD, 1)
-    core._moved_to[_key(2)] = (GUARD, 2)
-    core._moved_fetches[7] = (_key(1), _key(2))
+    for index in (1, 2, 3):
+        core._moved_to[_key(index)] = (GUARD, index)
+    core._moved_fetches[7] = (_key(1), _key(2), _key(3))
     core._completion_queue.append(
-        (7, {_key(1): _FAILED_RESULT, _key(2): _failed_result("remote_failure")})
+        (
+            7,
+            {
+                _key(1): _FAILED_RESULT,
+                _key(2): _failed_result("remote_failure"),
+                _key(3): _failed_result("not_resident"),
+            },
+        )
     )
     assert [handle for handle, _ in worker.kvcr.poll_completed()] == [7]
-    assert list(core._moved_to) == [_key(1)]
+    assert list(core._moved_to) == [_key(1), _key(2)]
 
 
-# F2: an invalidation from the Guard for a key it already holds is a finished move.
-def test_invalidation_from_the_guard_records_moved_to():
+# T6 (F2, P3b): re-offloading a key the Guard already holds is answered by an
+# invalidate that echoes the batch's move_id; it records the key and drops it.
+def test_reoffload_of_a_guard_held_key_records_via_the_invalidate(pairs):
+    pair = pairs(watermark=0)
+    source, target = pair.source, pair.target
+    source.store([1])
+    core = source.kvcr._core
+    remote = _RemoteDramTarget(core, GUARD)
+    key = _key(1)
+    source.agent.state = "DONE"
+    assert _start(core, remote, [key], 6.0) == [key]
+    pair.until(lambda: remote._outcomes and pair.idle())
+    assert remote.poll() == [(key, True)]
+    # Fetch it back as a copy; the Guard keeps its own.
+    target.agent.state = "DONE"
+    handle = core.fetch([key], source_endpoint=GUARD, source_hashes={key: 1})
+    pair.until(lambda: handle in source.results and pair.idle())
+    result = source.results.pop(handle)[key]
+    assert result.success
+    assert source.kvcr.release([result.release_handle]) == [
+        (result.release_handle, True)
+    ]
+    assert source.kvcr.query([key]) == [_HIT]
+    assert target.kvcr.query([key]) == [_HIT]
+    remote.moved_to.clear()
+    writes = _start_writes_for(target, key)
+    assert _start(core, remote, [key], 6.0) == [key]
+    pair.until(lambda: remote._outcomes and pair.idle())
+    assert remote.poll() == [(key, True)]
+    assert remote.moved_to == {key: (GUARD, 1)}
+    assert source.kvcr.query([key]) == [_MISS]
+    # Answered by the invalidate alone, carrying the second batch's id.
+    assert _start_writes_for(target, key) == writes
+    moves = [
+        _move_id(raw)
+        for _, raw in source.control.sent
+        if _decode_control_message(raw)["type"] == "keys_to_fetch"
+    ]
+    invalidates = [
+        message.get("move_id")
+        for _, raw in target.control.sent
+        if (message := _decode_control_message(raw))["type"] == "invalidate"
+    ]
+    assert invalidates == moves[-1:]
+
+
+# F2: an invalidate settles only keys of the batch whose id it echoes.
+def test_invalidate_settles_only_its_own_batch():
     worker = _Worker(slots=8, watermark=0)
     core, target = _locked_target(worker, [1, 2])
     _start(core, target, [_key(1)], 6.0)
-    target._invalidated("tcp://other:1", (_key(2),))
-    assert target.moved_to == {}
-    target._invalidated(GUARD, (_key(1), _key(2)))
-    assert target.moved_to == {_key(1): (GUARD, 1), _key(2): (GUARD, 2)}
+    move_id = target._sent[_key(1)].move_id
+    with core._state_lock:
+        assert target._invalidated(move_id + 1, (_key(1), _key(2))) == ()
+        assert target.moved_to == {}
+        assert target._invalidated(move_id, (_key(1), _key(2))) == (_key(1),)
+    assert target.moved_to == {_key(1): (GUARD, 1)}
     assert target.poll() == [(_key(1), True)]
     assert not target._sent
 
@@ -527,21 +816,23 @@ def test_moved_to_cap_evicts_the_oldest():
     worker = _Worker(slots=8, watermark=0, max_records=2)
     core, target = _locked_target(worker, [1, 2, 3])
     for index in (1, 2, 3):
-        target._invalidated(GUARD, (_key(index),))
+        target._record(_key(index), index)
     assert list(target.moved_to) == [_key(2), _key(3)]
-    target._invalidated(GUARD, (_key(2),))  # a refreshed key is the newest
-    target._invalidated(GUARD, (_key(1),))
+    target._record(_key(2), 2)  # a refreshed key is the newest
+    target._record(_key(1), 1)
     assert list(target.moved_to) == [_key(2), _key(1)]
 
 
-# F4: a move of the same key to another destination is not ours.
-def test_same_key_moved_to_two_destinations_records_only_the_guard():
+# F4: a move of the same key under another id, or none, is not ours.
+def test_move_of_the_same_key_under_another_id_is_not_ours():
     worker = _Worker(slots=8, watermark=0)
     core, target = _locked_target(worker, [1])
     _start(core, target, [_key(1)], 6.0)
-    target._move_finished((_key(1),), (), "tcp://peer:1")
+    move_id = target._sent[_key(1)].move_id
+    target._move_finished((_key(1),), (), None)  # a router's kv.move
+    target._move_finished((_key(1),), (), move_id + 1)
     assert target.moved_to == {} and target.poll() == []
-    target._move_finished((_key(1),), (), GUARD)
+    target._move_finished((_key(1),), (), move_id)
     assert target.moved_to == {_key(1): (GUARD, 1)}
     assert target.poll() == [(_key(1), True)]
 
