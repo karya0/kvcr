@@ -290,6 +290,7 @@ class _IndependentHintHandler(_HintHandler):
                     source_endpoint=source,
                     source_hashes=dict(zip(group.keys, group.block_hashes)),
                     move=request.move,
+                    move_id=request.move_id,
                 )
             except Exception as error:
                 # Fatal progress failures retain their ordinary API behavior.

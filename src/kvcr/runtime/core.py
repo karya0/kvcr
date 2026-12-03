@@ -39,7 +39,6 @@ from ..types import (
     InventoryEvent,
     MemoryRef,
     OpEntryResult,
-    OpEntryStatus,
     OpHandle,
     OpResult,
     PinHandle,
@@ -856,6 +855,7 @@ class _KVCRCore:
         source_endpoint: str | None = None,
         source_hashes: Mapping[BlockKey, int] | None = None,
         move: bool = False,
+        move_id: int | None = None,
     ) -> OpHandle:
         if move:
             if not isinstance(source_endpoint, str) or not source_endpoint:
@@ -886,6 +886,7 @@ class _KVCRCore:
                     declaration,
                     set(ordered_keys) if move else None,
                     block_hashes=source_hashes,
+                    move_id=move_id,
                 )
                 if source_endpoint is not None
                 else None
@@ -997,22 +998,19 @@ class _KVCRCore:
             for handle, entries in completed:
                 for key in self._moved_fetches.pop(handle, ()):
                     result = entries.get(key)
-                    # Only a failure on the Guard or transfer side says the Guard
-                    # no longer holds the key; a local deadline or capacity failure
-                    # (a bare FAILED with no reason) leaves the record intact.
-                    if result is None or not (
-                        result.success
-                        or (
-                            result.status is OpEntryStatus.FAILED
-                            and result.reason is None
-                        )
+                    # Only the Guard saying it no longer holds the key clears the
+                    # record; a missing result, a timeout, an abort or any other
+                    # failure leaves it intact.
+                    if (
+                        result is not None
+                        and result.reason == Reason.NOT_RESIDENT.value
                     ):
                         if self._moved_to.pop(key, None) is not None:
                             logger.warning(
                                 "KVCR moved-to record cleared after fetch-back "
                                 "failure key=%r reason=%s",
                                 key,
-                                None if result is None else result.reason,
+                                result.reason,
                             )
         if self._nvtx_operations:
             for handle, _ in completed:

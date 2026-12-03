@@ -43,7 +43,7 @@ class _SourcePinOp(_Op):
     # Keys this move marked pending; reopened if they are not written.
     moving: tuple[BlockKey, ...] = ()
     evict_on_finish: bool = False
-    target_endpoint: str | None = None
+    move_id: int | None = None
     # Keys admission turned away (another move owns them, or they are busy).
     excluded: set[BlockKey] = field(default_factory=set)
     framework_pins: set[PinHandle] = field(default_factory=set)
@@ -86,15 +86,21 @@ class _RemoteSources:
         self._fw_pins_by_op: dict[_OpId, set[PinHandle]] = {}
         self._releasing_framework_pins: set[PinHandle] = set()
         # Owner-thread observer of finished moves: (marked keys, keys kept,
-        # destination control endpoint).
+        # move_id).
         self.move_finished: (
-            Callable[[tuple[BlockKey, ...], tuple[BlockKey, ...], str | None], None]
+            Callable[[tuple[BlockKey, ...], tuple[BlockKey, ...], int | None], None]
             | None
         ) = None
-        # Owner-thread observer of an invalidation: (sender endpoint, keys).
-        self.invalidated: Callable[[str | None, tuple[BlockKey, ...]], None] | None = (
+        # Owner-thread admission of a move carrying a move_id: (move_id, keys)
+        # -> the keys it may move. Without one, such a move moves nothing.
+        self.admit_move: Callable[[int, frozenset[BlockKey]], set[BlockKey]] | None = (
             None
         )
+        # Owner-thread filter of an invalidation carrying a move_id:
+        # (move_id, keys) -> the keys to drop. Without one, it drops nothing.
+        self.invalidated: (
+            Callable[[int, tuple[BlockKey, ...]], tuple[BlockKey, ...]] | None
+        ) = None
 
     def retry_releases(self) -> None:
         self._release_framework_pins(tuple(self._releasing_framework_pins))
@@ -115,7 +121,7 @@ class _RemoteSources:
             pins = self._fw_pins_by_op.pop(item.op_id, None)
             if item.state is _SourceWriteState.FINISHED:
                 if item.marked and self.move_finished is not None:
-                    self.move_finished(item.marked, item.moving, item.target_endpoint)
+                    self.move_finished(item.marked, item.moving, item.move_id)
                 if item.moving:
                     self._kvcr._invalidation_handler.reopen(item.moving)
                 self._kvcr._remove_block_dependencies(item)
@@ -354,7 +360,7 @@ class _RemoteSources:
             completed_indices=tuple(completed_indices),
             moving=source_pin.moving,
             marked=source_pin.moving,
-            target_endpoint=source_pin.target_endpoint,
+            move_id=source_pin.move_id,
             evictions=evictions if source_pin.evict_on_finish else None,
             failure_reason=failure_reason,
             unserved=unserved,
@@ -507,6 +513,12 @@ class _RemoteSources:
             if busy:
                 op.excluded.update(busy)
                 op.keys = op.keys.difference(busy)
+        if op.move_id is not None:
+            # An offload batch moves only the keys its source still admits.
+            admit = self.admit_move
+            admitted = set() if admit is None else admit(op.move_id, op.keys)
+            op.excluded.update(op.keys.difference(admitted))
+            op.keys = op.keys.intersection(admitted)
         kvcr._add_block_dependencies(op, new_operation=True)
         if op.move:
             # Reject new reads and deposits of these keys while they move.

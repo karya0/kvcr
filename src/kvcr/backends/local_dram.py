@@ -58,6 +58,8 @@ class _NamedSource:
     move_keys: set[BlockKey] | None
     cached_keys: list[BlockKey] = field(default_factory=list)
     block_hashes: Mapping[BlockKey, int] | None = None
+    # The requesting source's move_id, echoed on its start_write and invalidate.
+    move_id: int | None = None
 
     def invalidate_cached(self, core: "_KVCRCore") -> None:
         """Send one invalidation for the complete local hits found so far."""
@@ -77,6 +79,7 @@ class _NamedSource:
                     keys=keys,
                     key_layout=self.layout,
                     source_control_endpoint=self.source,
+                    move_id=self.move_id,
                 )
             )
         except Exception:

@@ -332,6 +332,7 @@ class _RemoteFWDram:
             request_id=request_id if current_hint is not None else None,
             move=evict_on_finish,
             g2_only=named_source is not None,
+            move_id=named_source.move_id if named_source is not None else None,
             unserved=unserved,
             key_layout=(
                 kvcr._block_record_map[keys[0]].local_dram.key_layout
@@ -493,10 +494,13 @@ class _RemoteFWDram:
                 self._apply_progress_update(item)
             elif isinstance(item, _Invalidate):
                 # The destination holds these keys; drop eligible local copies.
-                if self._sources.invalidated is not None:
-                    self._sources.invalidated(item.sender_control_endpoint, item.keys)
+                # One answering an offload batch drops only that batch's keys.
+                keys = item.keys
+                if item.move_id is not None:
+                    observer = self._sources.invalidated
+                    keys = () if observer is None else observer(item.move_id, keys)
                 self._kvcr._invalidation_handler.submit(
-                    item.keys, key_layout=item.key_layout
+                    keys, key_layout=item.key_layout
                 )
             elif isinstance(item, _KeysToFetch):
                 # A source resolved its hashes; fetch them once outside the lock.
@@ -1091,7 +1095,7 @@ class _RemoteFWDram:
             local_sources=(),
             _backend=self,
             g2_only=payload.g2_only,
-            target_endpoint=payload.sender_control_endpoint,
+            move_id=payload.move_id,
             route=(target_agent, self._route_generation.get(target_agent, 0)),
             nvtx_state=_NvtxState(
                 requested_blocks=len(keys),
@@ -1133,7 +1137,7 @@ class _RemoteFWDram:
                 nvtx_state=op.nvtx_state,
                 move=move,
                 evict_on_finish=op.evictions is not None,
-                target_endpoint=op.target_endpoint,
+                move_id=op.move_id,
             )
         )
 

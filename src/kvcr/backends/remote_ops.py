@@ -48,6 +48,8 @@ class _StartWrite(_PeerMessage, tag="start_write"):
     move: bool = False
     # Independent operations must not acquire or reuse framework memory.
     g2_only: bool = False
+    # Echo of the _KeysToFetch move_id this write serves, if it had one.
+    move_id: int | None = None
 
 
 class _FetchGroup(msgspec.Struct, frozen=True):
@@ -81,6 +83,9 @@ class _KeysToFetch(_PeerMessage, tag="keys_to_fetch"):
     message_id: str | None
     move: bool
     groups: tuple[_FetchGroup, ...]
+    # Identifies one offload batch; the destination echoes it on its
+    # start_write and invalidate so the source can match them to the batch.
+    move_id: int | None = None
 
 
 class _Invalidate(_PeerMessage, tag="invalidate"):
@@ -88,6 +93,8 @@ class _Invalidate(_PeerMessage, tag="invalidate"):
 
     keys: tuple[BlockKey, ...]
     key_layout: tuple[str, ...]
+    # Echo of the _KeysToFetch move_id this invalidation answers, if it had one.
+    move_id: int | None = None
 
 
 class _TargetMetadata(_PeerMessage, tag="target_metadata"):
@@ -234,6 +241,7 @@ class _TargetPullOp(_RemoteOp):
     key_layout: tuple[str, ...] = ()
     move: bool = False
     g2_only: bool = False
+    move_id: int | None = None
     success: bool = False
     completed_keys: set[BlockKey] = field(default_factory=set)
     probe_sent: bool = False
@@ -347,6 +355,7 @@ class _TargetPullOp(_RemoteOp):
                         key_layout=self.key_layout if self.local_fill else (),
                         move=self.move,
                         g2_only=self.g2_only,
+                        move_id=self.move_id,
                     ),
                 )
             if not sent:
@@ -615,8 +624,8 @@ class _SourceWriteOp(_RemoteOp):
     moving: tuple[BlockKey, ...] = ()
     # The move's keys when written; those no longer in moving were accepted.
     marked: tuple[BlockKey, ...] = ()
-    # The destination's control endpoint, when it sent one.
-    target_endpoint: str | None = None
+    # The start_write's move_id, when it carried one.
+    move_id: int | None = None
     # None means copy; else the keys to evict by layout, set at source preparation.
     evictions: dict[tuple[str, ...], list[BlockKey]] | None = None
     # None uses caller cleanup; a tuple (even empty) is owned by progress.
