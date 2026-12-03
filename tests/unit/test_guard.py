@@ -792,31 +792,41 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
     monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 4)
     path = tmp_path / "inventory.jsonl"
     sink = guard_module._JsonlInventorySink(str(path), 0)
-    caller = threading.get_ident()
+    callers: list[int] = []
     caller_records = []
 
     class _CallerLogs(logging.Handler):
         def emit(self, record):
-            if record.thread == caller:
+            if record.thread in callers:
                 caller_records.append(record)
 
     handler = _CallerLogs()
-    guard_module.logger.addHandler(handler)
     core = SimpleNamespace(
+        _state_lock=threading.RLock(),
         _inventory_sink_callback=sink,
         _block_record_map={},
         _source_index_enabled=False,
         _key_history_enabled=False,
     )
-    started = time.monotonic()
+    def publish_under_lock():
+        callers.append(threading.get_ident())
+        with core._state_lock:
+            for _ in range(10):
+                assert _KVCRCore._publish_inventory(
+                    core, (BlockKey(b"\x01"),), CacheTier.LOCAL_G2, removed=False
+                )
+
+    publisher = threading.Thread(target=publish_under_lock)
+    guard_module.logger.addHandler(handler)
     try:
-        for _ in range(10):
-            assert _KVCRCore._publish_inventory(
-                core, (BlockKey(b"\x01"),), CacheTier.LOCAL_G2, removed=False
-            )
+        publisher.start()
+        # The writer is stalled in open(); the lock holder must still finish.
+        publisher.join(timeout=10)
     finally:
         guard_module.logger.removeHandler(handler)
-    assert time.monotonic() - started < 1.0
+    assert not publisher.is_alive()
+    assert core._state_lock.acquire(blocking=False)
+    core._state_lock.release()
     assert sink.dropped == 6
     assert caller_records == []
     release.set()
@@ -824,6 +834,56 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
     sink.close()
     assert sink.lost_at_close == 0
     assert len(path.read_text().splitlines()) == 4
+
+
+def test_inventory_sink_counts_the_in_flight_event_as_lost(
+    monkeypatch, tmp_path
+) -> None:
+    release = threading.Event()
+    in_write = threading.Event()
+
+    class _StalledFile:
+        def write(self, _text):
+            in_write.set()
+            release.wait(10)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        guard_module, "open", lambda *a, **k: _StalledFile(), raising=False
+    )
+    sink = guard_module._JsonlInventorySink(str(tmp_path / "inventory.jsonl"), 0)
+    event = InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False)
+    sink(event)
+    assert in_write.wait(10)
+    sink(event)
+    sink.close()
+    assert sink.lost_at_close == 2
+    release.set()
+
+
+def test_inventory_sink_suppressed_drop_report_is_logged_at_next_emit(
+    monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.WARNING, logger="kvcr.service.guard")
+    monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 1)
+    sink = guard_module._JsonlInventorySink("/nonexistent/dir/inventory.jsonl", 0)
+    sink._stop.set()
+    sink._thread.join(timeout=10)
+    # Writer thread has exited; drive the reporter directly.
+    sink._last_log = time.monotonic()
+    sink.dropped = 3
+    sink._report_drops()
+    assert sink._reported_dropped == 0
+    assert not any("queue full" in m for m in caplog.messages)
+    sink._last_log = float("-inf")
+    sink._report_drops()
+    assert sink._reported_dropped == 3
+    assert any("dropped 3 events" in m for m in caplog.messages)
 
 
 @pytest.mark.parametrize(
