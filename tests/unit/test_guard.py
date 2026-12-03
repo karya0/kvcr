@@ -798,7 +798,7 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
         sink(event)
     assert time.monotonic() - started < 1.0
     assert sink.dropped == 6
-    assert any("sink full" in message for message in caplog.messages)
+    assert any("queue full" in message for message in caplog.messages)
     release.set()
     sink.close()
     assert len(path.read_text().splitlines()) == 4
