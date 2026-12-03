@@ -23,8 +23,8 @@ from typing import Any, NamedTuple
 import msgspec
 
 from ..api import KVCRBindings
-from ..backends.remote_ops import _CONTROL_DECODER, _KeysToFetch
 from ..backends.local_disk import _G3Residency
+from ..backends.remote_ops import _CONTROL_DECODER, _KeysToFetch
 from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
