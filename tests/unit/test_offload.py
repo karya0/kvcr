@@ -546,11 +546,12 @@ def test_same_key_moved_to_two_destinations_records_only_the_guard():
     assert target.poll() == [(_key(1), True)]
 
 
-# A hinted op (named source) with a moved key ignores the moved-to record and leaves it be.
+# A hinted op (named source) ignores the moved-to record and leaves it be.
 def test_hinted_op_with_a_moved_key_ignores_the_record(pairs):
     pair = _moved_pair(pairs)
     source = pair.source
     core = source.kvcr._core
+    pair.target.agent.state = "DONE"
     handle = core.fetch(
         [_key(1), _key(9)],
         source_endpoint=GUARD,
