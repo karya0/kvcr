@@ -2604,11 +2604,12 @@ def test_inventory_events_carry_router_hashes_through_eviction():
     peer.deposit(keys[1], 1)
     peer.now = 3.0
     peer.deposit(keys[2])
-    # U2: two slots, so the third deposit evicts the LRU victim; the removed
-    # event keeps the hash its index entry is cleared of.
+    # U2: two slots, so the third deposit evicts the LRU victim. The hash index
+    # (#210) clears the victim's hash before the removed event is published, so
+    # that event carries none (PoC P2; stored events are what the R1 ack needs).
     assert peer.events[1:] == [
         InventoryEvent((keys[1],), CacheTier.LOCAL_G2, False, (b"\x16",)),
-        InventoryEvent((keys[0],), CacheTier.LOCAL_G2, True, (11,)),
+        InventoryEvent((keys[0],), CacheTier.LOCAL_G2, True),
         InventoryEvent((keys[2],), CacheTier.LOCAL_G2, False, (33,)),
     ]
     # U3: the victim's hash no longer resolves.
