@@ -123,6 +123,8 @@ class _PendingHint:
     remaining: int
     # Move keys for which the owner has queued the source handoff.
     handed_off: set[BlockKey] | None
+    # Hashes this destination now holds, for the completion ack.
+    completed: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -368,9 +370,23 @@ class _IndependentHintHandler(_HintHandler):
                 or (pending.handed_off is not None and key not in pending.handed_off)
             ):
                 failures[block_hash] = reason
+            else:
+                pending.completed.append(block_hash)
         pending.remaining -= 1
         if pending.remaining:
             return
+        ack = self._core._hint_ack_sink
+        if ack is not None:
+            # A Dynamo-side registrar publishes what landed here; partial
+            # successes count, so this runs whatever the final status. Blocks
+            # evicted between landing and this settle are not advertised.
+            held = tuple(
+                block_hash
+                for block_hash in pending.completed
+                if block_hash in self._core._block_hash_map
+            )
+            if held:
+                ack(receipt, held)
         self._core._hints_dispatcher.report(
             msgspec.structs.replace(
                 receipt,
