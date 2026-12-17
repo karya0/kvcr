@@ -65,7 +65,7 @@ class GuardResidency:
         self._lock = Lock()
         self._closed = False
         self._sequence = self._generation = 0
-        self._confirmed: dict[int, tuple[BlockKey, int]] = {}
+        self._confirmed: dict[int, tuple[BlockKey, int, ResidencySource]] = {}
         self._hash_by_key: dict[BlockKey, int] = {}
         self._batches: OrderedDict[
             tuple[ResidencySource, tuple[tuple[int, int], ...]], None
@@ -103,10 +103,15 @@ class GuardResidency:
                 if current is None or current[0] != key:
                     self._drop(native_hash)
                     self._generation += 1
-                    current = (key, self._generation)
+                    current = (key, self._generation, source)
                     self._confirmed[native_hash] = current
                     self._hash_by_key[key] = native_hash
-                members.append((native_hash, current[1]))
+                # A different writer can settle a local hit without moving bytes.
+                # Keep the existing provenance for that resident generation.
+                if current[2] == source:
+                    members.append((native_hash, current[1]))
+            if not members:
+                return
             batch = (source, tuple(sorted(members)))
             if batch not in self._batches:
                 self._batches[batch] = None
@@ -125,7 +130,7 @@ class GuardResidency:
             sequence = self._sequence
             confirmed = {
                 native_hash: generation
-                for native_hash, (_, generation) in self._confirmed.items()
+                for native_hash, (_, generation, _) in self._confirmed.items()
             }
             batches = tuple(self._batches)
         rows = []

@@ -18,7 +18,7 @@ from _kvcr_test_utils import (
 )
 from test_guard import _TEST_SPEC, _fake_attachment, _Journal
 from test_hints_fetch import _KEY, _envelope, _idle, _independent
-from test_kvcr_remote_target import _Pair
+from test_kvcr_remote_target import _Pair, _Peer
 
 from kvcr.backends.remote_ops import (
     _FetchGroup,
@@ -476,13 +476,11 @@ def _seed_guard_source(pair):
     pair.source.agent.state = "DONE"
 
 
-def _copy_guard_prefix(pair):
+def _copy_guard_prefix(pair, hashes=(1001, 1002, 999)):
     report_count = len(pair.target_reports)
     pair.source.kvcr.submit_hint(
         _envelope(
-            _independent(
-                "copy", pair.target.control.endpoint, (1001, 1002, 999), "kv.prefetch"
-            )
+            _independent("copy", pair.target.control.endpoint, hashes, "kv.prefetch")
         )
     )
     pair.until(lambda: len(pair.target_reports) > report_count)
@@ -516,6 +514,58 @@ def test_guard_residency_polls_confirmed_copies_and_eviction(guard_pair):
     pair.target.kvcr.close()
     with pytest.raises(RuntimeError, match="residency is closed"):
         residency.snapshot()
+
+
+def test_guard_residency_keeps_origin_when_another_writer_hits(guard_pair):
+    pair = guard_pair
+    second = _Peer("second-source", key_adapter=_PrefixAdapter())
+    bindings = {}
+    for index, peer in enumerate((pair.source, second), start=1):
+        incarnation = peer.kvcr._core._remote_fw_dram._dangling_ops.incarnation
+        bindings[(peer.control.endpoint, incarnation)] = ResidencySource(
+            peer.name, str(index)
+        )
+    residency = GuardResidency("31", bindings)
+    core = pair.target.kvcr._core
+    core._guard_residency = residency
+    core._key_adapter = None
+    _set_digest(pair, _DIGEST)
+    _seed_guard_source(pair)
+    _copy_guard_prefix(pair)
+    assert residency.snapshot().sources == (
+        ResidencyBatch("source", "1", (1001, 1002)),
+    )
+
+    pair.source = second
+    pair.offsets[0] = [0, 0]
+    pair.delivered.clear()
+    _set_digest(pair, _DIGEST)
+    for index, native_hash in enumerate((1001, 2001)):
+        second.deposit(BlockKey(native_hash.to_bytes(8, "big") + b"group-0"), index)
+    second.agent.state = "DONE"
+    transfers = len(second.agent.xfers)
+    _copy_guard_prefix(pair, (1001,))
+    assert pair.target_reports[-1].status is HintStatus.COMPLETED
+    assert len(second.agent.xfers) == transfers
+
+    _evict_guard_suffix(pair)
+    _copy_guard_prefix(pair, (1001, 2001))
+    assert pair.target_reports[-1].status is HintStatus.COMPLETED
+    assert residency.snapshot().sources == (
+        ResidencyBatch("source", "1", (1001,)),
+        ResidencyBatch("second-source", "2", (2001,)),
+    )
+
+    pair.target.kvcr.submit_hint(
+        _envelope(
+            _HintAction("remove", "kv.invalidate", "1.0", {"block_hashes": [1001]})
+        )
+    )
+    _copy_guard_prefix(pair, (1001,))
+    assert residency.snapshot().sources == (
+        ResidencyBatch("second-source", "2", (2001,)),
+        ResidencyBatch("second-source", "2", (1001,)),
+    )
 
 
 def test_guard_residency_withdraws_an_ambiguous_hash(guard_pair):
