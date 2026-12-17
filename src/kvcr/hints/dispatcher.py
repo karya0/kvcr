@@ -168,12 +168,14 @@ class HintDispatcher:
         """
         logger.debug(
             "KV hint result; action_id=%s action_type=%s status=%s reason=%s "
-            "failures=%s",
+            "failures=%s request_id=%s message_id=%s",
             result.action_id,
             result.action_type,
             result.status.value,
             result.reason,
             result.failures,
+            result.request_id,
+            result.message_id,
         )
 
     # Main thread, under the state lock.

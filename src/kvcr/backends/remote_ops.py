@@ -490,6 +490,25 @@ class _TargetPullOp(_RemoteOp):
                     result,
                     _format_counts(unserved_counts),
                 )
+                if (
+                    not self.local_fill
+                    and self.expected_source_incarnation
+                    and completed_keys
+                ):
+                    logger.debug(
+                        "KVCR_EVENT remote_deliver_keys request_id=%s op=%d target=%s "
+                        "source=%s source_incarnation=%s block_keys=%s",
+                        self.request_id,
+                        self.op_id[1],
+                        backend._kvcr.nixl_agent_name,
+                        self.remote_ctrl_ep,
+                        self.source_incarnation,
+                        ":".join(
+                            key.hex()
+                            for key in self.ordered_keys
+                            if key in completed_keys
+                        ),
+                    )
             return True, True
 
         if self.state is _TargetPullState.QUARANTINED:
@@ -858,7 +877,7 @@ class _SourceWriteOp(_RemoteOp):
             return
         logger.debug(
             "KVCR_EVENT source_transfer_completed op=%d source_op=%d target=%s "
-            "blocks=%d bytes=%d result=%s unserved=%s",
+            "blocks=%d bytes=%d result=%s source_incarnation=%s unserved=%s",
             self.op_handle,
             self.op_id[1],
             self.route[0],
@@ -869,6 +888,7 @@ class _SourceWriteOp(_RemoteOp):
             if self.success
             else 0,
             result,
+            self._backend._dangling_ops.incarnation,
             _format_counts(
                 {reason: len(indices) for reason, indices in self.unserved.items()}
             ),

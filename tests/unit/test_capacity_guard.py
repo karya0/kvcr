@@ -3,6 +3,7 @@
 """Capacity-only Guard: lazy layout from the first writer, the hint-completed ack."""
 
 import json
+import logging
 import os
 import sys
 import time
@@ -534,7 +535,7 @@ def test_residency_gate_rejects_missing_digest_and_changed_layout():
     ],
 )
 def test_strict_guard_seed_snapshot_and_fetch(
-    guard_pair, tmp_path, stale, digest, reason
+    guard_pair, tmp_path, stale, digest, reason, caplog
 ):
     pair = guard_pair
     worker, guard = pair.source, pair.target
@@ -586,18 +587,26 @@ def test_strict_guard_seed_snapshot_and_fetch(
     hint.actions[0].payload["source_incarnation"] = (
         "old" if stale else cut.guard_incarnation
     )
-    worker.kvcr.submit_hint(hint, "read")
-    guard.agent.state = "DONE"
-    transfers = len(guard.agent.xfers)
-    op = worker.kvcr.deliver({key: [worker.ref(1)]}, request_id="read")
-    pair.until(lambda: op in worker.results)
+    with caplog.at_level(logging.DEBUG):
+        worker.kvcr.submit_hint(hint, "read")
+        guard.agent.state = "DONE"
+        transfers = len(guard.agent.xfers)
+        op = worker.kvcr.deliver({key: [worker.ref(1)]}, request_id="read")
+        pair.until(lambda: op in worker.results)
     result = worker.results[op][key]
     assert result.success == (reason is None)
     assert len(guard.agent.xfers) == transfers + (reason is None)
     if reason is None:
         assert worker.primary.raw[16:] == b"a" * 16
+        assert (
+            f"remote_deliver_keys request_id=read op={op} "
+            f"target={worker.kvcr.config.nixl_agent_name} "
+            f"source={guard.control.endpoint} "
+            f"source_incarnation={cut.guard_incarnation} block_keys={key.hex()}"
+        ) in caplog.text
     else:
         assert result.reason == reason
+        assert "remote_deliver_keys" not in caplog.text
 
 
 def test_guard_residency_polls_confirmed_copies_and_eviction(guard_pair):

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
@@ -27,6 +29,9 @@ if TYPE_CHECKING:
     from ..service.residency import ResidencySource
     from ..types import BlockKey, OpEntryResult, OpHandle
     from .dispatcher import HintDispatcher
+
+
+logger = logging.getLogger(__name__)
 
 
 class _HintHandler(ABC):
@@ -81,6 +86,21 @@ class _FetchHintHandler(_HintHandler):
                 message_id=message_id,
             )
         )
+        if (
+            hint.ACTION_TYPE == "kv.fetch"
+            and hint.source_incarnation is not None
+            and logger.isEnabledFor(logging.DEBUG)
+        ):
+            logger.debug(
+                "KVCR_EVENT remote_hint_admitted request_id=%s message_id=%s "
+                "action_id=%s source=%s source_incarnation=%s block_hashes=%s",
+                request_id,
+                message_id,
+                hint.action_id,
+                hint.source_endpoint,
+                hint.source_incarnation,
+                json.dumps(sorted(hint.block_hashes), separators=(",", ":")),
+            )
 
 
 class _NoRetainHintHandler(_HintHandler):
