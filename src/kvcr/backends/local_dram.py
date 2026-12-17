@@ -59,6 +59,7 @@ class _NamedSource:
     cached_keys: list[BlockKey] = field(default_factory=list)
     block_hashes: Mapping[BlockKey, int] | None = None
     handed_off: set[BlockKey] | None = None
+    incarnation: str | None = None
 
     def invalidate_cached(self, core: "_KVCRCore") -> None:
         """Send one invalidation for the complete local hits found so far."""

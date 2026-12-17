@@ -56,6 +56,7 @@ from .protocol import (
     _Released,
     _TierConfig,
 )
+from .residency import GuardResidency
 
 logger = logging.getLogger(__name__)
 
@@ -88,9 +89,12 @@ class _PoolRegistry:
         startup_timeout_seconds: int | None = None,
         inventory_sink_path: str | None = None,
         control: tuple[str, int, str | None] | None = None,
+        residency: GuardResidency | None = None,
     ) -> None:
         if control is not None and guard_count != 1:
             raise ValueError("a capacity-only Guard service runs exactly one Guard")
+        if residency is not None and control is None:
+            raise ValueError("Guard residency requires a capacity-only Guard")
         # Every Guard opens the sink path itself; lines on a shared FIFO can
         # interleave, so only a regular file (or a missing path) is accepted.
         if inventory_sink_path is not None:
@@ -137,6 +141,7 @@ class _PoolRegistry:
                         startup_timeout_seconds=startup_timeout_seconds,
                         inventory_sink_path=inventory_sink_path,
                         control=control,
+                        residency=residency,
                     )
                 except BaseException:
                     # Nothing has recorded this pool group yet, so the sweep
@@ -566,6 +571,7 @@ class _KVCRService:
         startup_timeout_seconds: int | None = None,
         inventory_sink_path: str | None = None,
         control: tuple[str, int, str | None] | None = None,
+        residency: GuardResidency | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -592,6 +598,7 @@ class _KVCRService:
             startup_timeout_seconds,
             inventory_sink_path,
             control,
+            residency,
         )
         try:
             self._server = _ThreadingUnixServer(

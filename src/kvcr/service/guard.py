@@ -56,6 +56,7 @@ from .recovery_journal import (
     read_handback,
     write_recovery_snapshot,
 )
+from .residency import GuardResidency
 
 logger = logging.getLogger(__name__)
 
@@ -381,8 +382,11 @@ class _FirstWriterGate:
     then the core's progress thread.
     """
 
-    def __init__(self, channel: ZmqPeerControlChannel) -> None:
+    def __init__(
+        self, channel: ZmqPeerControlChannel, residency: GuardResidency | None = None
+    ) -> None:
         self._channel = channel
+        self._residency = residency
         self._initialized = False
         self._held: list[tuple[bytes, float]] = []
         self._peers: OrderedDict[tuple[str | None, str | None], bool] = OrderedDict()
@@ -437,6 +441,9 @@ class _FirstWriterGate:
             # endpoint or incarnation before they can pin the layout or digest.
             if not request.sender_control_endpoint or not request.sender_incarnation:
                 self._drop("invalid_sender", peer)
+                continue
+            if self._residency is not None and self._residency.source(*peer) is None:
+                self._drop("unbound_residency_source", peer)
                 continue
             layouts = [(str(name), int(size)) for name, size in request.pool_layouts]
             if not fits(layouts):
@@ -741,7 +748,10 @@ class _Guard:
         startup_timeout_seconds: int | None = None,
         inventory_sink_path: str | None = None,
         control: tuple[str, int, str | None] | None = None,
+        residency: GuardResidency | None = None,
     ) -> None:
+        if residency is not None and control is None:
+            raise ValueError("Guard residency requires a capacity-only Guard")
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
         ):
@@ -768,7 +778,7 @@ class _Guard:
             if advertise_host is None:
                 # As with a claim: peers answer the routes its requests carry.
                 channel.endpoint = None
-            self._gate = _FirstWriterGate(channel)
+            self._gate = _FirstWriterGate(channel, residency)
         self._core = None
         # Released cores still registering; _poll closes each once registered.
         self._orphans: list[_KVCRCore] = []
@@ -795,6 +805,7 @@ class _Guard:
         self._heartbeat_timeout = heartbeat_timeout_seconds
         self._startup_timeout = startup_timeout_seconds
         self._inventory_sink: _JsonlInventorySink | None = None
+        self._residency = residency
         if inventory_sink_path is not None:
             self._inventory_sink = _JsonlInventorySink(inventory_sink_path, guard_index)
         # Identity of the lease whose fencing failure has been logged: the actor
@@ -1410,6 +1421,8 @@ class _Guard:
         )
 
     def _record_background_failure(self, error: BaseException) -> None:
+        if self._residency is not None:
+            self._residency.close()
         with self._phase_lock:
             self._failure = error
             self._phase = _Phase.FAILED
@@ -1526,6 +1539,7 @@ class _Guard:
         )
         if self._inventory_sink is not None:
             core._hint_ack_sink = self._inventory_sink.ack
+        core._guard_residency = self._residency
         self._core = core
         self._log_promotion_stage("core_init_done")
         # Registration can take long; promotion's start() waits for it.
@@ -1550,6 +1564,8 @@ class _Guard:
     def _close_resources(self) -> None:
         # Stop every core, released ones first; a refused close keeps the
         # pool mapped below.
+        if self._residency is not None:
+            self._residency.close()
         failure: BaseException | None = None
         for core in (*self._orphans, self._core):
             if core is None:

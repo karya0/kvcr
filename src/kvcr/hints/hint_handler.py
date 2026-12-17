@@ -24,6 +24,7 @@ from .results import HintResult, HintStatus
 if TYPE_CHECKING:
     from ..backends.remote_ops import _KeysToFetch
     from ..runtime.core import _KVCRCore
+    from ..service.residency import ResidencySource
     from ..types import BlockKey, OpEntryResult, OpHandle
     from .dispatcher import HintDispatcher
 
@@ -125,6 +126,8 @@ class _PendingHint:
     handed_off: set[BlockKey] | None
     # Hashes this destination now holds, for the completion ack.
     completed: list[tuple[int, BlockKey]] = field(default_factory=list)
+    residency_source: ResidencySource | None = None
+    source_incarnation: str | None = None
 
 
 @dataclass
@@ -259,10 +262,16 @@ class _IndependentHintHandler(_HintHandler):
         source = request.sender_control_endpoint
         groups = request.groups
         key_count = sum(len(group.keys) for group in groups)
+        residency = core._guard_residency
+        binding = None
+        if residency is not None and source and request.sender_incarnation:
+            binding = residency.source(source, request.sender_incarnation)
         if core._local_dram is None:
             reason = "destination_has_no_managed_dram"
         elif not source or not request.sender_incarnation:
             reason = "invalid_request"
+        elif residency is not None and binding is None:
+            reason = "unbound_residency_source"
         elif (
             request.sender_incarnation == core._remote_fw_dram._dangling_ops.incarnation
         ):
@@ -293,7 +302,15 @@ class _IndependentHintHandler(_HintHandler):
             )
             return
 
-        pending = _PendingHint(receipt, len(groups), set() if request.move else None)
+        pending = _PendingHint(
+            receipt,
+            len(groups),
+            set() if request.move else None,
+            residency_source=binding,
+            source_incarnation=request.sender_incarnation
+            if binding is not None
+            else None,
+        )
         # Move protection starts with each layout group's fetch. An inventory
         # callback that calls submit_hint() can still invalidate a key in a later group.
         for group in groups:
@@ -375,6 +392,19 @@ class _IndependentHintHandler(_HintHandler):
         pending.remaining -= 1
         if pending.remaining:
             return
+        if pending.residency_source is not None:
+            core = self._core
+            with core._state_lock:
+                index = core._block_hash_map
+                readable = core._local_dram._pools._source_state.index
+                core._guard_residency.confirm(
+                    pending.residency_source,
+                    tuple(
+                        (h, key)
+                        for h, key in pending.completed
+                        if index.get(h) == key and readable.get(key)
+                    ),
+                )
         ack = self._core._hint_ack_sink
         if ack is not None:
             # A Dynamo-side registrar publishes what landed here; partial

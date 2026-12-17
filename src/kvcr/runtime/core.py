@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from ..api import KVCRBindings
     from ..backends.remote_sources import _FwMemResidency
     from ..hints.hint_handler import _HintFetch
+    from ..service.residency import GuardResidency
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +232,7 @@ class _KVCRCore:
         # Set by a Guard: called with (receipt, completed hashes) when a
         # kv.prefetch/kv.move with this node as destination settles.
         self._hint_ack_sink: Callable[[Any, tuple[int, ...]], None] | None = None
+        self._guard_residency: "GuardResidency | None" = None
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
@@ -820,6 +822,9 @@ class _KVCRCore:
                     set(ordered_keys) if move else None,
                     block_hashes=source_hashes,
                     handed_off=hint_fetch.hint.handed_off if hint_fetch else None,
+                    incarnation=hint_fetch.hint.source_incarnation
+                    if hint_fetch
+                    else None,
                 )
                 if source_endpoint is not None
                 else None
@@ -963,6 +968,8 @@ class _KVCRCore:
     def close(self) -> None:
         if self._closed:
             return
+        if self._guard_residency is not None:
+            self._guard_residency.close()
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1114,6 +1121,20 @@ class _KVCRCore:
     ) -> bool:
         if not keys:
             return True
+        residency = self._guard_residency
+        if residency is not None and tier is CacheTier.LOCAL_G2:
+            if removed:
+                residency.remove(keys)
+            else:
+                ambiguous = [
+                    h
+                    for key in keys
+                    if (record := self._block_record_map.get(key)) is not None
+                    and type(h := record.block_hash) is int
+                    and isinstance(self._block_hash_map.get(h), set)
+                ]
+                if ambiguous:
+                    residency.withdraw_ambiguous(ambiguous)
         callback = self._inventory_sink_callback
         hashes = None
         if callback is not None:

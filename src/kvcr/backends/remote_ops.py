@@ -229,6 +229,7 @@ class _TargetPullOp(_RemoteOp):
     probe_sent: bool = False
     source_incarnation: str | None = None
     uncertain: bool = False
+    expected_source_incarnation: str | None = None
     retried: bool = False
     # Why the whole operation failed, or why each unserved key was not written.
     failure_reason: str | None = None
@@ -287,8 +288,9 @@ class _TargetPullOp(_RemoteOp):
             self.state = _TargetPullState.START_WRITE
         if self.state is _TargetPullState.START_WRITE:
             if not self.retried:
-                self.source_incarnation = backend._dangling_ops.sources.get(
-                    self.remote_ctrl_ep
+                self.source_incarnation = (
+                    self.expected_source_incarnation
+                    or backend._dangling_ops.sources.get(self.remote_ctrl_ep)
                 )
             else:
                 # A stale ACK from the dead peer may have re-acked the endpoint.

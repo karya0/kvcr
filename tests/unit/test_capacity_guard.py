@@ -4,6 +4,7 @@
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -40,6 +41,7 @@ from kvcr.service.guard import (
     _JsonlInventorySink,
     _Phase,
 )
+from kvcr.service.residency import GuardResidency, ResidencyBatch, ResidencySource
 from kvcr.types import (
     BlockKey,
     CacheTier,
@@ -445,6 +447,161 @@ def test_capacity_guard_emits_native_residency_deltas(guard_pair, tmp_path):
     assert (added, removed) == ([1001, 1002], [1002])
     if output := os.getenv("GAAS_RESIDENCY_OUTPUT"):
         Path(output).write_text(json.dumps({"added": added, "removed": removed}))
+
+
+def _bound_residency(
+    pair, guard_incarnation="31", source_id="worker-owner", source_incarnation="7"
+):
+    peer = pair.source.kvcr._core._remote_fw_dram._dangling_ops
+    residency = GuardResidency(
+        guard_incarnation,
+        {
+            (pair.source.control.endpoint, peer.incarnation): ResidencySource(
+                source_id, source_incarnation
+            )
+        },
+    )
+    pair.target.kvcr._core._guard_residency = residency
+    pair.target.kvcr._core._key_adapter = None
+    _set_digest(pair, _DIGEST)
+    return residency
+
+
+def _seed_guard_source(pair):
+    pair.source.kvcr.submit_hint(
+        _envelope(_HintAction("free", "kv.invalidate", "1.0", {"block_hashes": [123]}))
+    )
+    for index, block_hash in enumerate((1001, 1002)):
+        pair.source.deposit(BlockKey(block_hash.to_bytes(8, "big") + b"group-0"), index)
+    pair.source.agent.state = "DONE"
+
+
+def _copy_guard_prefix(pair):
+    report_count = len(pair.target_reports)
+    pair.source.kvcr.submit_hint(
+        _envelope(
+            _independent(
+                "copy", pair.target.control.endpoint, (1001, 1002, 999), "kv.prefetch"
+            )
+        )
+    )
+    pair.until(lambda: len(pair.target_reports) > report_count)
+    _idle(pair)
+
+
+def _evict_guard_suffix(pair):
+    pair.target.kvcr.submit_hint(
+        _envelope(
+            _HintAction("remove", "kv.invalidate", "1.0", {"block_hashes": [1002]})
+        )
+    )
+
+
+def test_guard_residency_polls_confirmed_copies_and_eviction(guard_pair):
+    pair = guard_pair
+    residency = _bound_residency(pair)
+    _seed_guard_source(pair)
+    assert not residency.snapshot().sources
+
+    _copy_guard_prefix(pair)
+    first = residency.snapshot()
+    assert first.sources == (ResidencyBatch("worker-owner", "7", (1001, 1002)),)
+
+    _evict_guard_suffix(pair)
+    second = residency.snapshot()
+    assert second.guard_incarnation == first.guard_incarnation == "31"
+    assert second.sequence == first.sequence + 1
+    assert second.sources == (ResidencyBatch("worker-owner", "7", (1001,)),)
+    assert residency.snapshot().sequence == second.sequence + 1
+    pair.target.kvcr.close()
+    with pytest.raises(RuntimeError, match="residency is closed"):
+        residency.snapshot()
+
+
+def test_guard_residency_withdraws_an_ambiguous_hash(guard_pair):
+    pair = guard_pair
+    residency = _bound_residency(pair)
+    _seed_guard_source(pair)
+    hint = _envelope(
+        _independent("copy", pair.target.control.endpoint, (1001,), "kv.prefetch")
+    )
+    pair.source.kvcr.submit_hint(hint)
+    pair.until(lambda: pair.target_reports)
+    _idle(pair)
+    assert residency.snapshot().sources == (
+        ResidencyBatch("worker-owner", "7", (1001,)),
+    )
+
+    pair.source.kvcr.submit_hint(
+        _envelope(_HintAction("free", "kv.invalidate", "1.0", {"block_hashes": [1001]}))
+    )
+    alias = BlockKey((1001).to_bytes(8, "big") + b"group-1")
+    pair.source.deposit(alias)
+    pair.source.agent.state = "DONE"
+    pair.source.kvcr.submit_hint(hint)
+    pair.until(lambda: len(pair.target_reports) == 2)
+    _idle(pair)
+    original = BlockKey((1001).to_bytes(8, "big") + b"group-0")
+    assert (
+        pair.target.kvcr.query((original, alias))
+        == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 2
+    )
+    assert not residency.snapshot().sources
+
+
+@pytest.mark.parametrize("restart_during_copy", [False, True])
+def test_guard_residency_fences_source_restart(
+    guard_pair, monkeypatch, restart_during_copy
+):
+    pair = guard_pair
+    residency = _bound_residency(pair)
+    _seed_guard_source(pair)
+    peer = pair.source.kvcr._core._remote_fw_dram._dangling_ops
+    if restart_during_copy:
+        target = pair.target.kvcr._core._remote_fw_dram
+        send = target._send_control
+
+        def restart_on_pull(progress, endpoint, message):
+            if isinstance(message, _StartWrite):
+                peer.incarnation = "replacement"
+            return send(progress, endpoint, message)
+
+        monkeypatch.setattr(target, "_send_control", restart_on_pull)
+    else:
+        peer.incarnation = "replacement"
+
+    _copy_guard_prefix(pair)
+    report = pair.target_reports[-1]
+    assert report.status is HintStatus.FAILED
+    if not restart_during_copy:
+        assert report.reason == "unbound_residency_source"
+    assert not residency.snapshot().sources
+
+
+@pytest.mark.skipif(
+    os.getenv("GAAS_LIVE_GUARD") != "1", reason="live subprocess fixture"
+)
+def test_live_residency_snapshots(guard_pair):
+    pair = guard_pair
+    residency = _bound_residency(
+        pair,
+        os.environ["GAAS_GUARD_INCARNATION"],
+        os.environ["GAAS_SOURCE_ID"],
+        os.environ["GAAS_SOURCE_INCARNATION"],
+    )
+    _seed_guard_source(pair)
+    for command in sys.stdin:
+        command = command.strip()
+        if command == "stop":
+            break
+        if command == "copy":
+            _copy_guard_prefix(pair)
+        elif command == "remove":
+            _evict_guard_suffix(pair)
+        else:
+            assert command == "snapshot"
+        payload = msgspec.json.encode(residency.snapshot()).decode()
+        print(f"GUARD_SNAPSHOT {payload}", flush=True)
 
 
 def test_digestless_writer_is_checked_by_layout_only(capacity, caplog):

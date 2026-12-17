@@ -333,6 +333,9 @@ class _RemoteFWDram:
             move=evict_on_finish,
             g2_only=named_source is not None,
             handed_off=named_source.handed_off if named_source is not None else None,
+            expected_source_incarnation=(
+                named_source.incarnation if named_source is not None else None
+            ),
             unserved=unserved,
             key_layout=(
                 kvcr._block_record_map[keys[0]].local_dram.key_layout
@@ -896,6 +899,7 @@ class _RemoteFWDram:
             payload.reason
             in (Reason.METADATA_REQUIRED.value, Reason.SOURCE_RESTARTED.value)
             and incarnation
+            and op.expected_source_incarnation in (None, incarnation)
             and not op.retried
             and op.state is _TargetPullState.WAITING_WRITE_DONE
             and not progress._stop_requested
