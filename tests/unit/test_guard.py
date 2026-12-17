@@ -806,6 +806,7 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
     core = SimpleNamespace(
         _state_lock=threading.RLock(),
         _inventory_sink_callback=sink,
+        _guard_residency=None,
         _block_record_map={},
         _key_history_enabled=False,
     )
