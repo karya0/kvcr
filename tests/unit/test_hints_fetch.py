@@ -123,11 +123,14 @@ def test_second_fetch_for_a_request(monkeypatch, one_envelope, second_source, ex
     second.payload["no_retain"] = True  # Applied whether the store replaces or fails.
     for hints in [(first, second)] if one_envelope else [(first,), (second,)]:
         kvcr.submit_hint(_envelope(*hints), "req")
-    # The store's rules apply within an envelope as across calls, and it reports
-    # neither the replacement nor the failure.
+    second_result = (
+        (HintStatus.ACCEPTED, None)
+        if second_source == "tcp://a:1"
+        else (HintStatus.REJECTED, "hint_conflict")
+    )
     assert _take(results) == [
         ("a1", HintStatus.ACCEPTED, None),
-        ("a2", HintStatus.ACCEPTED, None),
+        ("a2", *second_result),
     ]
     assert kvcr.query((_key(1), _key(2)), "req") == expected
     assert kvcr._core._no_retain == {2}
@@ -149,19 +152,28 @@ def test_mixed_valid_and_unknown_hints(monkeypatch):
     }
 
 
-def test_fenced_fetch_conflict_is_not_logged_as_admitted(monkeypatch, caplog):
+def test_fenced_fetch_conflict_is_reported_as_rejected(monkeypatch, caplog):
     kvcr, _ = _fetch_kvcr(monkeypatch)
     first, second = _fetch("a1", "tcp://a:1", [1]), _fetch("a2", "tcp://a:1", [2])
     first.payload["source_incarnation"] = "old"
     second.payload["source_incarnation"] = "new"
-    with caplog.at_level("DEBUG", logger="kvcr.hints.hint_handler"):
+    with caplog.at_level("DEBUG", logger="kvcr.hints"):
         kvcr.submit_hint(_envelope(first), "req")
-        kvcr.submit_hint(_envelope(second), "req")
+        kvcr.submit_hint(_HintEnvelope("0.1", "m2", [second]), "req")
 
     assert kvcr.query((_key(1), _key(2)), "req") == [_MISS, _MISS]
     admissions = [line for line in caplog.messages if "remote_hint_admitted" in line]
-    assert len(admissions) == 1
-    assert "action_id=a1" in admissions[0]
+    assert admissions == [
+        "KVCR_EVENT remote_hint_admitted request_id=req message_id=m1 "
+        "action_id=a1 source=tcp://a:1 source_incarnation=old block_hashes=[1]",
+    ]
+    results = [line for line in caplog.messages if line.startswith("KV hint result;")]
+    assert results == [
+        "KV hint result; action_id=a1 action_type=kv.fetch status=ACCEPTED "
+        "reason=None failures=None request_id=req message_id=m1",
+        "KV hint result; action_id=a2 action_type=kv.fetch status=REJECTED "
+        "reason=hint_conflict failures=None request_id=req message_id=m2",
+    ]
 
 
 def test_all_invalid_envelope_does_not_raise_from_submit_hint(monkeypatch):

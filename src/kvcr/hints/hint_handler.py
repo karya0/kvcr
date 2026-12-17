@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 import msgspec
 
+from ..types import Reason
 from .hint_types import (
     _Hint,
     _KVFetchHint,
@@ -77,6 +78,17 @@ class _FetchHintHandler(_HintHandler):
             evict_on_finish=hint.ACTION_TYPE == "kv.evict_on_fetch",
             source_incarnation=hint.source_incarnation,
         )
+        if request_id is not None and not admitted:
+            self._dispatcher.report(
+                reject_hint(
+                    hint.action_id,
+                    hint.ACTION_TYPE,
+                    Reason.HINT_CONFLICT.value,
+                    message_id,
+                    request_id,
+                )
+            )
+            return
         self._dispatcher.report(
             HintResult(
                 action_id=hint.action_id,
