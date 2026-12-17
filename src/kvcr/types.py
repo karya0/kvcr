@@ -184,6 +184,32 @@ class InventoryEvent(msgspec.Struct, frozen=True):
     block_hashes: tuple[int | bytes | None, ...] | None = None
 
 
+class RoutingBlock(msgspec.Struct, frozen=True):
+    """Normalized prefix metadata supplied by an optional routing integration.
+
+    The native hash resolves to a KVCR key. The routing hash and parent belong
+    to the external prefix index. Position is the zero-based block offset.
+    """
+
+    native_hash: int
+    routing_hash: int
+    tokens_hash: int
+    parent_hash: int | None
+    position: int
+    mm_extra_info: bytes | None = None
+
+    def __post_init__(self) -> None:
+        hashes = (self.native_hash, self.routing_hash, self.tokens_hash)
+        if self.parent_hash is not None:
+            hashes += (self.parent_hash,)
+        if any(type(value) is not int or not 0 <= value < 1 << 64 for value in hashes):
+            raise ValueError("routing metadata needs unsigned integer hashes")
+        if type(self.position) is not int or not 0 <= self.position < 1 << 32:
+            raise ValueError("routing metadata needs an unsigned block position")
+        if self.mm_extra_info is not None and not isinstance(self.mm_extra_info, bytes):
+            raise ValueError("routing multimodal metadata must be bytes")
+
+
 class BlockMeta(msgspec.Struct, frozen=True):
     block_key: BlockKey
     size_bytes: int

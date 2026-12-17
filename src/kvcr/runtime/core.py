@@ -49,6 +49,7 @@ from ..types import (
     RegionDescriptor,
     ReleaseHandle,
     ReleaseResult,
+    RoutingBlock,
 )
 from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
@@ -62,6 +63,7 @@ from .progress import (
     _TransferRef,
     _wait_for_wake,
 )
+from .routing_inventory import _RoutingInventory
 
 if TYPE_CHECKING:
     from ..api import KVCRBindings
@@ -228,6 +230,12 @@ class _KVCRCore:
         self.framework_control = bindings.framework_control
         self._key_adapter = bindings.key_adapter
         self._inventory_sink_callback = bindings.inventory_sink
+        self._routing_block = bindings.routing_block
+        self._routing_inventory = (
+            _RoutingInventory(self, bindings.routing_inventory)
+            if bindings.routing_inventory is not None
+            else None
+        )
         # Set by a Guard: called with (receipt, completed hashes) when a
         # kv.prefetch/kv.move with this node as destination settles.
         self._hint_ack_sink: Callable[[Any, tuple[int, ...]], None] | None = None
@@ -508,6 +516,24 @@ class _KVCRCore:
             and not residency.pending_labels
             and len(residency.slots) == len(residency.key_layout)
         )
+
+    def _resolve_routing_blocks(
+        self, groups: Iterable[dict[BlockKey, int]]
+    ) -> tuple[RoutingBlock, ...]:
+        provider = self._routing_block
+        if provider is None:
+            return ()
+        try:
+            return tuple(
+                block
+                for group in groups
+                for key, native_hash in group.items()
+                if isinstance(block := provider(key, native_hash), RoutingBlock)
+                and block.native_hash == native_hash
+            )
+        except Exception:
+            logger.warning("KVCR routing metadata provider failed", exc_info=True)
+            return ()
 
     # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
     # operation can fall back between both sources.
@@ -1114,6 +1140,9 @@ class _KVCRCore:
     ) -> bool:
         if not keys:
             return True
+        routing = getattr(self, "_routing_inventory", None)
+        if routing is not None and tier is CacheTier.LOCAL_G2:
+            routing.local_changed(keys, removed=removed)
         callback = self._inventory_sink_callback
         hashes = None
         if callback is not None:

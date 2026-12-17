@@ -34,6 +34,7 @@ from ..config import (
 )
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
+from ..runtime.routing_inventory import RoutingInventorySink
 from ..types import BlockKey, InventoryEvent, PoolBlockLayouts
 from .memory import (
     KVCRPoolAttachment,
@@ -741,6 +742,7 @@ class _Guard:
         startup_timeout_seconds: int | None = None,
         inventory_sink_path: str | None = None,
         control: tuple[str, int, str | None] | None = None,
+        routing_inventory: RoutingInventorySink | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -795,6 +797,7 @@ class _Guard:
         self._heartbeat_timeout = heartbeat_timeout_seconds
         self._startup_timeout = startup_timeout_seconds
         self._inventory_sink: _JsonlInventorySink | None = None
+        self._routing_inventory_sink = routing_inventory
         if inventory_sink_path is not None:
             self._inventory_sink = _JsonlInventorySink(inventory_sink_path, guard_index)
         # Identity of the lease whose fencing failure has been logged: the actor
@@ -1514,7 +1517,9 @@ class _Guard:
                 startup_timeout_seconds=self._startup_timeout,
             ),
             KVCRBindings(
-                framework_control=self._control, inventory_sink=self._inventory_sink
+                framework_control=self._control,
+                inventory_sink=self._inventory_sink,
+                routing_inventory=self._routing_inventory_sink,
             ),
             KVCRBackendConfigs(
                 local_dram=dram,

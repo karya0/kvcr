@@ -41,6 +41,7 @@ from .types import (
     QueryStatus,
     ReleaseHandle,
     ReleaseResult,
+    RoutingBlock,
 )
 
 if TYPE_CHECKING:
@@ -78,6 +79,13 @@ class KVCRBindings(msgspec.Struct, frozen=True):
 
     # Resilience failures and transfer lifecycle events; defaults to logging.
     on_resilience_event: Callable[[Exception], None] | None = None
+
+    # Optional normalized prefix metadata for independent transfers. Providers
+    # and sinks run on the owner thread and should not block or reenter KVCR.
+    routing_block: Callable[[BlockKey, int], RoutingBlock | None] | None = None
+    routing_inventory: (
+        Callable[[tuple[RoutingBlock, ...], tuple[RoutingBlock, ...]], None] | None
+    ) = None
 
 
 class KVCR:

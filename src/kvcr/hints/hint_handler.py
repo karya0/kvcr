@@ -24,7 +24,7 @@ from .results import HintResult, HintStatus
 if TYPE_CHECKING:
     from ..backends.remote_ops import _KeysToFetch
     from ..runtime.core import _KVCRCore
-    from ..types import BlockKey, OpEntryResult, OpHandle
+    from ..types import BlockKey, OpEntryResult, OpHandle, RoutingBlock
     from .dispatcher import HintDispatcher
 
 
@@ -125,6 +125,7 @@ class _PendingHint:
     handed_off: set[BlockKey] | None
     # Hashes this destination now holds, for the completion ack.
     completed: list[tuple[int, BlockKey]] = field(default_factory=list)
+    routing_blocks: tuple[RoutingBlock, ...] = ()
 
 
 @dataclass
@@ -202,6 +203,7 @@ class _IndependentHintHandler(_HintHandler):
                     failures[h] = "protected"
             status = HintStatus.COMPLETED if queued else HintStatus.FAILED
         elif groups:
+            routing_blocks = core._resolve_routing_blocks(groups.values())
             core._progress.submit(
                 _KeysToFetch(
                     action_id=hint.action_id,
@@ -217,6 +219,7 @@ class _IndependentHintHandler(_HintHandler):
                         for (layout, sizes), hashes_by_key in groups.items()
                     ),
                     source_control_endpoint=hint.destination_endpoint,
+                    routing_blocks=routing_blocks,
                 )
             )
         core._hints_dispatcher.report(
@@ -293,7 +296,12 @@ class _IndependentHintHandler(_HintHandler):
             )
             return
 
-        pending = _PendingHint(receipt, len(groups), set() if request.move else None)
+        pending = _PendingHint(
+            receipt,
+            len(groups),
+            set() if request.move else None,
+            routing_blocks=request.routing_blocks,
+        )
         # Move protection starts with each layout group's fetch. An inventory
         # callback that calls submit_hint() can still invalidate a key in a later group.
         for group in groups:
@@ -375,6 +383,10 @@ class _IndependentHintHandler(_HintHandler):
         pending.remaining -= 1
         if pending.remaining:
             return
+        if pending.routing_blocks and self._core._routing_inventory is not None:
+            self._core._routing_inventory.admit(
+                pending.routing_blocks, pending.completed
+            )
         ack = self._core._hint_ack_sink
         if ack is not None:
             # A Dynamo-side registrar publishes what landed here; partial

@@ -22,7 +22,14 @@ from ..runtime.progress import (
     _RegionMaps,
     _TransferRef,
 )
-from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
+from ..types import (
+    BlockKey,
+    OpEntryResult,
+    OpEntryStatus,
+    OpHandle,
+    Reason,
+    RoutingBlock,
+)
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
@@ -70,6 +77,7 @@ class _KeysToFetch(_PeerMessage, tag="keys_to_fetch"):
     # Guard takes its layout from the first writer and checks each peer once.
     pool_layouts: list[tuple[str, int]] | None = None
     compatibility_digest: str | None = None
+    routing_blocks: tuple[RoutingBlock, ...] = ()
 
 
 class _Invalidate(_PeerMessage, tag="invalidate"):
