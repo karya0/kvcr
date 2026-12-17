@@ -70,7 +70,7 @@ class _FetchHintHandler(_HintHandler):
         _NoRetainHintHandler.apply(self._core, hint)
         # One store call per hint; the store's own rules apply (a later hint
         # replaces the request's hashes, a different source fails the request).
-        self._core._remote_fw_dram.submit_hint(
+        admitted = self._core._remote_fw_dram.submit_hint(
             hint.source_endpoint,
             hint.block_hashes,
             request_id,
@@ -87,7 +87,8 @@ class _FetchHintHandler(_HintHandler):
             )
         )
         if (
-            hint.ACTION_TYPE == "kv.fetch"
+            admitted
+            and hint.ACTION_TYPE == "kv.fetch"
             and hint.source_incarnation is not None
             and logger.isEnabledFor(logging.DEBUG)
         ):

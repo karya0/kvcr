@@ -149,6 +149,21 @@ def test_mixed_valid_and_unknown_hints(monkeypatch):
     }
 
 
+def test_fenced_fetch_conflict_is_not_logged_as_admitted(monkeypatch, caplog):
+    kvcr, _ = _fetch_kvcr(monkeypatch)
+    first, second = _fetch("a1", "tcp://a:1", [1]), _fetch("a2", "tcp://a:1", [2])
+    first.payload["source_incarnation"] = "old"
+    second.payload["source_incarnation"] = "new"
+    with caplog.at_level("DEBUG", logger="kvcr.hints.hint_handler"):
+        kvcr.submit_hint(_envelope(first), "req")
+        kvcr.submit_hint(_envelope(second), "req")
+
+    assert kvcr.query((_key(1), _key(2)), "req") == [_MISS, _MISS]
+    admissions = [line for line in caplog.messages if "remote_hint_admitted" in line]
+    assert len(admissions) == 1
+    assert "action_id=a1" in admissions[0]
+
+
 def test_all_invalid_envelope_does_not_raise_from_submit_hint(monkeypatch):
     kvcr, results = _fetch_kvcr(monkeypatch)
     bad = _HintAction("a1", "kv.fetch", "1.0", {"block_hashes": []})

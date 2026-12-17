@@ -176,7 +176,8 @@ class _RemoteFWDram:
         *,
         evict_on_finish: bool = False,
         source_incarnation: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Return whether the advice was stored for this request."""
         kvcr = self._kvcr
         if request_id is not None:
             previous = self._request_hints.get(request_id)
@@ -191,7 +192,7 @@ class _RemoteFWDram:
                         status=_nvtx.Status.REJECTED,
                         reason=Reason.HINT_CONFLICT,
                     )
-                return
+                return False
             if previous is not None and previous.evict_on_finish != evict_on_finish:
                 logger.debug(
                     "KV hint eviction change ignored by existing operations; "
@@ -222,6 +223,7 @@ class _RemoteFWDram:
             )
         if src is not None and self._options.eager_ctrl_connect:
             kvcr._progress.submit(_TargetMetadataRequest(src))
+        return request_id is not None
 
     def query(self, key: BlockKey, request_id: str) -> bool:
         """Return whether ``key`` matches the request's remote hint."""
