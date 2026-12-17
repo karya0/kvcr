@@ -237,6 +237,10 @@ There is no start-time layout or digest: the first `kv.prefetch`/`kv.move` reque
 
 With `--inventory-sink-path`, each such request that lands blocks on the Guard also writes one `{"kind": "hint_completed", "action_type", "action_id", "message_id", "block_hashes"}` line (the completion ack), for a registrar that publishes the Guard's holdings.
 
+For native residency snapshots, configure `--control-advertise-host`, `--residency-config` and `--residency-snapshot-path`. The config is trusted JSON with a `compatibility_digest` and a `sources` array. Each source binds a producer's `endpoint` and `incarnation` (`KVCR.peer_incarnation`) to the router's `source_id` and `source_incarnation`. Seed from a bound producer using `kv.prefetch` with native block hashes. Both writer and reader must configure the same `RemoteFWDramOptions.compatibility_digest` and pool layout.
+
+Use a private directory shared by the Guard and its local reader, with one Guard per snapshot path. The Guard atomically replaces the JSON file on startup and once per second. Its full cut carries `guard_incarnation`, `sequence`, and `sources` of `{source_id, source_incarnation, hashes}`. Decode hashes as unsigned 64-bit integers. Readers must use advancing sequences to renew the advisory lease and supply `guard_incarnation` as `source_incarnation` in `kv.fetch` hints so stale advice cannot read from a replacement Guard.
+
 Known limitations (not handled):
 
 - A first writer that is wrong but fits the pools still wins; only a restart re-chooses the layout.

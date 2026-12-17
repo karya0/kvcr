@@ -15,6 +15,7 @@ from _kvcr_test_utils import (
     _HintAction,
     _PrefixAdapter,
     _record_hint_results,
+    _router_hint,
 )
 from test_guard import _TEST_SPEC, _fake_attachment, _Journal
 from test_hints_fetch import _KEY, _envelope, _idle, _independent
@@ -41,7 +42,14 @@ from kvcr.service.guard import (
     _JsonlInventorySink,
     _Phase,
 )
-from kvcr.service.residency import GuardResidency, ResidencyBatch, ResidencySource
+from kvcr.service.residency import (
+    GuardResidency,
+    ResidencyBatch,
+    ResidencySnapshot,
+    ResidencySource,
+    _load_residency,
+    _publish_residency,
+)
 from kvcr.types import (
     BlockKey,
     CacheTier,
@@ -49,6 +57,7 @@ from kvcr.types import (
     OpEntryResult,
     OpEntryStatus,
     QueryStatus,
+    Reason,
 )
 
 _LAYOUT = [("", 16)]
@@ -493,6 +502,102 @@ def _evict_guard_suffix(pair):
             _HintAction("remove", "kv.invalidate", "1.0", {"block_hashes": [1002]})
         )
     )
+
+
+def test_residency_gate_rejects_missing_digest_and_changed_layout():
+    channel = _Channel()
+    residency = GuardResidency(
+        "31",
+        {("tcp://w1:1", "i1"): ResidencySource("owner", "7")},
+        compatibility_digest=_DIGEST,
+    )
+    gate = _FirstWriterGate(channel, residency)
+    channel.incoming = [_request(incarnation="old"), _request(digest=None)]
+    assert not gate.take_first_writer(lambda layouts: True)
+    channel.incoming = [_request()]
+    assert gate.take_first_writer(lambda layouts: True)
+    channel.incoming = [_request(layouts=[("", 8)]), _request(digest="model-b")]
+    assert [message for message, _ in gate.recv()] == [_request()]
+    assert gate.dropped == {
+        "unbound_residency_source": 1,
+        "incompatible_digest": 2,
+        "incompatible_layout": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "stale,digest,reason",
+    [
+        (False, _DIGEST, None),
+        (True, _DIGEST, Reason.SOURCE_RESTARTED),
+        (False, "model-b", Reason.LAYOUT_MISMATCH),
+    ],
+)
+def test_strict_guard_seed_snapshot_and_fetch(
+    guard_pair, tmp_path, stale, digest, reason
+):
+    pair = guard_pair
+    worker, guard = pair.source, pair.target
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "compatibility_digest": _DIGEST,
+                "sources": [
+                    {
+                        "endpoint": worker.control.endpoint,
+                        "incarnation": worker.kvcr.peer_incarnation,
+                        "source_id": "worker-owner",
+                        "source_incarnation": "7",
+                    }
+                ],
+            }
+        )
+    )
+    residency = _load_residency(config)
+    guard.kvcr._core._guard_residency = pair.gate._residency = residency
+    guard.kvcr._core._remote_fw_dram._dangling_ops.incarnation = (
+        residency.guard_incarnation
+    )
+    guard.kvcr._core._key_adapter = None
+    _set_digest(pair, _DIGEST)
+    _seed_guard_source(pair)
+    _copy_guard_prefix(pair)
+    path = tmp_path / "snapshot.json"
+    with _publish_residency(residency, path):
+        cut = msgspec.json.decode(path.read_bytes(), type=ResidencySnapshot)
+    assert cut.guard_incarnation == guard.kvcr.peer_incarnation
+    assert cut.sources == (ResidencyBatch("worker-owner", "7", (1001, 1002)),)
+
+    key = BlockKey((1001).to_bytes(8, "big") + b"group-0")
+    worker.kvcr.submit_hint(
+        _envelope(
+            _HintAction(
+                "evict",
+                "kv.invalidate",
+                "1.0",
+                {"block_hashes": [1001]},
+            )
+        )
+    )
+    assert worker.kvcr.query((key,)) == [(QueryStatus.MISS, None)]
+    _set_digest(pair, digest)
+    hint = _router_hint(guard.control.endpoint, (1001,))
+    hint.actions[0].payload["source_incarnation"] = (
+        "old" if stale else cut.guard_incarnation
+    )
+    worker.kvcr.submit_hint(hint, "read")
+    guard.agent.state = "DONE"
+    transfers = len(guard.agent.xfers)
+    op = worker.kvcr.deliver({key: [worker.ref(1)]}, request_id="read")
+    pair.until(lambda: op in worker.results)
+    result = worker.results[op][key]
+    assert result.success == (reason is None)
+    assert len(guard.agent.xfers) == transfers + (reason is None)
+    if reason is None:
+        assert worker.primary.raw[16:] == b"a" * 16
+    else:
+        assert result.reason == reason
 
 
 def test_guard_residency_polls_confirmed_copies_and_eviction(guard_pair):

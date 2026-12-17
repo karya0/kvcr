@@ -56,7 +56,7 @@ from .protocol import (
     _Released,
     _TierConfig,
 )
-from .residency import GuardResidency
+from .residency import GuardResidency, _load_residency, _publish_residency
 
 logger = logging.getLogger(__name__)
 
@@ -805,6 +805,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(keys and bytes hashes as hex) for the Dynamo dram_guard registrar",
     )
     parser.add_argument(
+        "--residency-config",
+        type=Path,
+        help="trusted JSON with a compatibility digest and explicit source bindings",
+    )
+    parser.add_argument(
+        "--residency-snapshot-path",
+        type=Path,
+        help="publish full JSON residency cuts to a private, shared volume",
+    )
+    parser.add_argument(
         "--disable-hugepages",
         action="store_true",
         help="never place pools on hugetlbfs",
@@ -816,6 +826,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("KVCR_LOG_LEVEL", "INFO"),
     )
     args = parser.parse_args(argv)
+    if bool(args.residency_config) != bool(args.residency_snapshot_path):
+        parser.error("--residency-config and --residency-snapshot-path are paired")
+    if args.residency_config is not None and (
+        args.control_port is None or args.control_advertise_host is None
+    ):
+        parser.error(
+            "Guard residency requires --control-port and --control-advertise-host"
+        )
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
     if args.control_port is None:
@@ -865,6 +883,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     """Run the standalone KVCR service daemon."""
     args = _parse_args()
+    residency = (
+        _load_residency(args.residency_config)
+        if args.residency_config is not None
+        else None
+    )
     logging.basicConfig(level=args.log_level)
     memmap.hugetlb_enabled = not args.disable_hugepages
 
@@ -913,6 +936,7 @@ def main() -> None:
                         args.control_port,
                         args.control_advertise_host,
                     ),
+                    residency=residency,
                 )
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
                 logger.info(
@@ -923,7 +947,12 @@ def main() -> None:
                     args.pool_sizes_bytes,
                     _DEFAULT_JOURNAL_BYTES,
                 )
-                server.serve_forever()
+                with (
+                    _publish_residency(residency, args.residency_snapshot_path)
+                    if residency is not None
+                    else contextlib.nullcontext()
+                ):
+                    server.serve_forever()
             except _ShutdownRequested:
                 pass
             finally:

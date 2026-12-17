@@ -138,6 +138,11 @@ class KVCR:
     def config(self) -> KVCRConfig:
         return self._core.config
 
+    @property
+    def peer_incarnation(self) -> str:
+        """Identity of this KVCR instance for explicit Guard source bindings."""
+        return self._core._remote_fw_dram._dangling_ops.incarnation
+
     def submit_hint(
         self,
         hints: msgspec.Struct,

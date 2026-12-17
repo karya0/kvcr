@@ -45,6 +45,8 @@ class _StartWrite(_PeerMessage, tag="start_write"):
     dst_descriptors: tuple[tuple[_TransferRef, ...], ...]
     key_layout: tuple[str, ...] = ()
     source_incarnation: str | None = None
+    compatibility_digest: str | None = None
+    pool_layouts: list[tuple[str, int]] | None = None
     move: bool = False
     # Independent operations must not acquire or reuse framework memory.
     g2_only: bool = False

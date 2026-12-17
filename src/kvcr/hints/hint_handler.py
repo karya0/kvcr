@@ -70,6 +70,7 @@ class _FetchHintHandler(_HintHandler):
             hint.block_hashes,
             request_id,
             evict_on_finish=hint.ACTION_TYPE == "kv.evict_on_fetch",
+            source_incarnation=hint.source_incarnation,
         )
         self._dispatcher.report(
             HintResult(

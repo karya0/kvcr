@@ -379,7 +379,8 @@ class _FirstWriterGate:
     every other message is dropped; after it they pass untouched. Each drop
     is counted in ``dropped`` by reason and logged at most once per reason
     every 10 s. One reader at a time: the Guard actor until the first writer,
-    then the core's progress thread.
+    then the core's progress thread. Residency export with a configured
+    digest checks the binding, digest and layout on every request.
     """
 
     def __init__(
@@ -442,8 +443,7 @@ class _FirstWriterGate:
             if not request.sender_control_endpoint or not request.sender_incarnation:
                 self._drop("invalid_sender", peer)
                 continue
-            if self._residency is not None and self._residency.source(*peer) is None:
-                self._drop("unbound_residency_source", peer)
+            if not self._admit_residency(request, peer):
                 continue
             layouts = [(str(name), int(size)) for name, size in request.pool_layouts]
             if not fits(layouts):
@@ -479,6 +479,15 @@ class _FirstWriterGate:
         if request is None:
             return True  # not a _KeysToFetch (or malformed: the core decides)
         peer = (request.sender_control_endpoint, request.sender_incarnation)
+        if not self._admit_residency(request, peer):
+            return False
+        strict_digest = (
+            self._residency is not None
+            and self._residency.compatibility_digest is not None
+        )
+        if strict_digest and request.pool_layouts != self.pool_layouts:
+            self._drop("incompatible_layout", peer)
+            return False
         known = self._peers.get(peer)
         if known is not None:
             if not known:
@@ -514,6 +523,28 @@ class _FirstWriterGate:
             compatible = True
         self._remember(request, compatible)
         return compatible
+
+    def _admit_residency(
+        self, request: _KeysToFetch, peer: tuple[str | None, str | None]
+    ) -> bool:
+        residency = self._residency
+        if residency is None:
+            return True
+        endpoint, incarnation = peer
+        if (
+            not endpoint
+            or not incarnation
+            or residency.source(endpoint, incarnation) is None
+        ):
+            self._drop("unbound_residency_source", peer)
+            return False
+        if (
+            residency.compatibility_digest is not None
+            and request.compatibility_digest != residency.compatibility_digest
+        ):
+            self._drop("incompatible_digest", peer)
+            return False
+        return True
 
     def _drop(
         self, reason: str, peer: tuple[str | None, str | None] | None, detail: str = ""
@@ -1540,6 +1571,10 @@ class _Guard:
         if self._inventory_sink is not None:
             core._hint_ack_sink = self._inventory_sink.ack
         core._guard_residency = self._residency
+        if self._residency is not None:
+            core._remote_fw_dram._dangling_ops.incarnation = (
+                self._residency.guard_incarnation
+            )
         self._core = core
         self._log_promotion_stage("core_init_done")
         # Registration can take long; promotion's start() waits for it.

@@ -2,13 +2,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """In-process snapshots of confirmed capacity-Guard residency."""
 
+import logging
+import os
+import tempfile
+import uuid
 from collections import OrderedDict
 from collections.abc import Collection, Mapping
-from threading import Lock
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event, Lock, Thread
 
 import msgspec
 
 from ..types import BlockKey
+
+logger = logging.getLogger(__name__)
 
 
 class ResidencySource(msgspec.Struct, frozen=True):
@@ -30,6 +38,72 @@ class ResidencySnapshot(msgspec.Struct, frozen=True):
     sources: tuple[ResidencyBatch, ...]
 
 
+class _SourceBinding(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    endpoint: str
+    incarnation: str
+    source_id: str
+    source_incarnation: str
+
+
+class _ResidencyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    compatibility_digest: str
+    sources: tuple[_SourceBinding, ...]
+
+
+def _load_residency(path: Path) -> "GuardResidency":
+    config = msgspec.json.decode(path.read_bytes(), type=_ResidencyConfig)
+    bindings = {
+        (row.endpoint, row.incarnation): ResidencySource(
+            row.source_id, row.source_incarnation
+        )
+        for row in config.sources
+    }
+    if not config.compatibility_digest or not bindings:
+        raise ValueError("Guard residency requires a compatibility digest and sources")
+    if len(bindings) != len(config.sources):
+        raise ValueError("Guard residency source bindings must be unique")
+    return GuardResidency(
+        uuid.uuid4().hex, bindings, compatibility_digest=config.compatibility_digest
+    )
+
+
+def _write_residency_snapshot(snapshot: ResidencySnapshot, path: Path) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temporary = Path(f.name)
+        try:
+            f.write(msgspec.json.encode(snapshot))
+            f.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def _publish_residency(residency: "GuardResidency", path: Path):
+    """Publish full cuts every second to a private volume owned by this service."""
+    stop = Event()
+    _write_residency_snapshot(residency.snapshot(), path)
+
+    def publish() -> None:
+        while not stop.wait(1):
+            try:
+                _write_residency_snapshot(residency.snapshot(), path)
+            except RuntimeError:
+                return  # The Guard closes residency when it can no longer serve.
+            except OSError:
+                # Stop refreshing the lease. The last cut expires at the reader.
+                logger.exception("Cannot publish Guard residency to %s", path)
+                return
+
+    thread = Thread(target=publish, name="kvcr-residency-publisher", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
 class GuardResidency:
     """Track only confirmed copies from explicitly bound sender processes.
 
@@ -45,6 +119,7 @@ class GuardResidency:
         sources: Mapping[tuple[str, str], ResidencySource],
         *,
         max_hashes: int = 16_384,
+        compatibility_digest: str | None = None,
     ) -> None:
         if not guard_incarnation or max_hashes < 1:
             raise ValueError("Guard residency needs an incarnation and positive limit")
@@ -58,7 +133,8 @@ class GuardResidency:
             for (endpoint, incarnation), source in sources.items()
         ):
             raise ValueError("Guard residency source bindings need complete identities")
-        self._incarnation = guard_incarnation
+        self.guard_incarnation = guard_incarnation
+        self.compatibility_digest = compatibility_digest
         self._sources = dict(sources)
         self._max_hashes = max_hashes
         self._batch_entries = 0
@@ -143,7 +219,7 @@ class GuardResidency:
                     ResidencyBatch(source.source_id, source.source_incarnation, hashes)
                 )
         return ResidencySnapshot(
-            self._incarnation, sequence, tuple(dict.fromkeys(rows))
+            self.guard_incarnation, sequence, tuple(dict.fromkeys(rows))
         )
 
     def close(self) -> None:

@@ -80,6 +80,7 @@ class _RequestHint:
     source: str | None
     block_hashes: frozenset[int]
     submitted_at: float | None
+    source_incarnation: str | None = None
     evict_on_finish: bool = False
     failed: bool = False
     missing_keys: frozenset[BlockKey] = frozenset()
@@ -174,11 +175,15 @@ class _RemoteFWDram:
         request_id: str | None,
         *,
         evict_on_finish: bool = False,
+        source_incarnation: str | None = None,
     ) -> None:
         kvcr = self._kvcr
         if request_id is not None:
             previous = self._request_hints.get(request_id)
-            if previous is not None and previous.source != src:
+            if previous is not None and (
+                previous.source != src
+                or previous.source_incarnation != source_incarnation
+            ):
                 self._request_hints[request_id] = replace(previous, failed=True)
                 if previous.trace is not None:
                     previous.trace.mark(
@@ -206,6 +211,7 @@ class _RemoteFWDram:
             self._request_hints[request_id] = _RequestHint(
                 source=src,
                 block_hashes=block_hashes,
+                source_incarnation=source_incarnation,
                 evict_on_finish=evict_on_finish,
                 submitted_at=(
                     previous.submitted_at
@@ -334,7 +340,9 @@ class _RemoteFWDram:
             g2_only=named_source is not None,
             handed_off=named_source.handed_off if named_source is not None else None,
             expected_source_incarnation=(
-                named_source.incarnation if named_source is not None else None
+                named_source.incarnation
+                if named_source is not None
+                else current_hint.source_incarnation
             ),
             unserved=unserved,
             key_layout=(
@@ -786,8 +794,11 @@ class _RemoteFWDram:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, _TargetMetadataAck):
             payload.source_control_endpoint = endpoint
-        if isinstance(payload, _KeysToFetch):
-            # A capacity-only Guard checks the layout, and the digest if set.
+        if isinstance(payload, _KeysToFetch) or (
+            isinstance(payload, _StartWrite)
+            and self._options.compatibility_digest is not None
+        ):
+            # Capacity-only Guards check the layout and configured domain.
             payload.pool_layouts = [tuple(layout) for layout in kvcr.pool_layouts]
             payload.compatibility_digest = self._options.compatibility_digest
         includes_metadata = (
@@ -1035,11 +1046,25 @@ class _RemoteFWDram:
                 )
             return
         expected = payload.source_incarnation
-        if expected is not None and expected != self._dangling_ops.incarnation:
+        residency = self._kvcr._guard_residency
+        strict_digest = (
+            residency.compatibility_digest if residency is not None else None
+        )
+        if (
+            strict_digest is not None or expected is not None
+        ) and expected != self._dangling_ops.incarnation:
             # Another process was quoted: refuse pre-submit so the target retries
             # once quoting us, instead of failing the request natively.
             self._refuse_start_write(
                 progress, payload, op_handle, Reason.SOURCE_RESTARTED.value
+            )
+            return
+        if strict_digest is not None and (
+            payload.compatibility_digest != strict_digest
+            or payload.pool_layouts != self._kvcr.pool_layouts
+        ):
+            self._refuse_start_write(
+                progress, payload, op_handle, Reason.LAYOUT_MISMATCH.value
             )
             return
         # Duplicate requests above must not terminate an already submitted write.

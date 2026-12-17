@@ -48,8 +48,8 @@ class RemoteFWDramOptions(msgspec.Struct, frozen=True):
     opportunistic_query: bool = False
     metadata_retry_interval_ms: int = 100
     backend: str = "UCX"
-    # Sent with this node's pool layouts (always sent) on every
-    # kv.prefetch/kv.move request; a capacity-only Guard compares it if set.
+    # Sent with the pool layout on independent copies and on reads from a
+    # capacity-only Guard that requires a compatibility digest.
     compatibility_digest: str | None = None
 
 
