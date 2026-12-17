@@ -5,11 +5,16 @@
 import json
 import os
 import time
+from pathlib import Path
 from unittest.mock import Mock
 
 import msgspec
 import pytest
-from _kvcr_test_utils import _PrefixAdapter, _record_hint_results
+from _kvcr_test_utils import (
+    _HintAction,
+    _PrefixAdapter,
+    _record_hint_results,
+)
 from test_guard import _TEST_SPEC, _fake_attachment, _Journal
 from test_hints_fetch import _KEY, _envelope, _idle, _independent
 from test_kvcr_remote_target import _Pair
@@ -379,6 +384,67 @@ def test_completed_prefetch_emits_a_completion_ack_line(
             "block_hashes": [123],
         }
     ]
+
+
+def test_capacity_guard_emits_native_residency_deltas(guard_pair, tmp_path):
+    """Export settled native hashes for the residency-only Dynamo spike."""
+    pair = guard_pair
+    source, target = pair.source, pair.target
+    core = target.kvcr._core
+    core._key_adapter = None
+    _set_digest(pair, _DIGEST)
+    source.kvcr.submit_hint(
+        _envelope(_HintAction("free", "kv.invalidate", "1.0", {"block_hashes": [123]}))
+    )
+    keys = tuple(BlockKey(h.to_bytes(8, "big") + b"group-0") for h in (1001, 1002))
+    for index, key in enumerate(keys):
+        source.deposit(key, index)
+    source.agent.state = "DONE"
+    path = tmp_path / "inventory.jsonl"
+    sink = _JsonlInventorySink(str(path), 0)
+    core._hint_ack_sink = sink.ack
+    core._inventory_sink_callback = sink
+    try:
+        source.kvcr.submit_hint(
+            _envelope(
+                _independent(
+                    "copy", target.control.endpoint, (1001, 1002, 999), "kv.prefetch"
+                )
+            )
+        )
+        pair.until(lambda: pair.target_reports)
+        _idle(pair)
+        assert pair.target_reports[-1].status is HintStatus.COMPLETED
+        hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+        assert target.kvcr.query(keys) == [hit, hit]
+
+        target.kvcr.submit_hint(
+            _envelope(
+                _HintAction("remove", "kv.invalidate", "1.0", {"block_hashes": [1002]})
+            )
+        )
+        assert target.kvcr.query(keys) == [hit, (QueryStatus.MISS, None)]
+    finally:
+        sink.close()
+
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    acks = [event for event in events if event.get("kind") == "hint_completed"]
+    assert len(acks) == 1 and acks[0]["action_id"] == "copy"
+    added = sorted(acks[0]["block_hashes"])
+    # Keep the local key mapping from the Guard's stores because its final
+    # removal can arrive without a hash once the last block record is gone.
+    native_by_key = {
+        key: block_hash
+        for event in events
+        if event.get("removed") is False
+        for key, block_hash in zip(event["keys"], event["block_hashes"], strict=True)
+    }
+    evictions = [event for event in events if event.get("removed")]
+    assert len(evictions) == 1 and evictions[0]["block_hashes"] is None
+    removed = [native_by_key[key] for key in evictions[0]["keys"]]
+    assert (added, removed) == ([1001, 1002], [1002])
+    if output := os.getenv("GAAS_RESIDENCY_OUTPUT"):
+        Path(output).write_text(json.dumps({"added": added, "removed": removed}))
 
 
 def test_digestless_writer_is_checked_by_layout_only(capacity, caplog):
