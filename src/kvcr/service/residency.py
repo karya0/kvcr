@@ -42,6 +42,25 @@ class ResidencySnapshot(msgspec.Struct, frozen=True):
 class _SourceBinding(ResidencySource, forbid_unknown_fields=True):
     endpoint: _Nonempty
     incarnation: _Nonempty
+    rank: Annotated[int, msgspec.Meta(ge=0, le=2**32 - 1)] = 0
+
+
+class _ConfirmedCopy(msgspec.Struct, frozen=True):
+    native_id: int
+    key: str
+    generation: int
+
+
+class _ConfirmedBatch(_SourceBinding, kw_only=True):
+    copies: tuple[_ConfirmedCopy, ...]
+
+
+class _ConfirmedSnapshot(msgspec.Struct, frozen=True):
+    guard_incarnation: str
+    guard_endpoint: str
+    sequence: int
+    compatibility_digest: str
+    sources: tuple[_ConfirmedBatch, ...]
 
 
 class _ResidencyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -51,12 +70,7 @@ class _ResidencyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 def _load_residency(path: Path) -> "GuardResidency":
     config = msgspec.json.decode(path.read_bytes(), type=_ResidencyConfig)
-    bindings = {
-        (row.endpoint, row.incarnation): ResidencySource(
-            row.source_id, row.source_incarnation
-        )
-        for row in config.sources
-    }
+    bindings = {(row.endpoint, row.incarnation): row for row in config.sources}
     if len(bindings) != len(config.sources):
         raise ValueError("Guard residency source bindings must be unique")
     return GuardResidency(
@@ -64,7 +78,9 @@ def _load_residency(path: Path) -> "GuardResidency":
     )
 
 
-def _write_residency_snapshot(snapshot: ResidencySnapshot, path: Path) -> None:
+def _write_residency_snapshot(
+    snapshot: ResidencySnapshot | _ConfirmedSnapshot, path: Path
+) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         try:
             file.write(msgspec.json.encode(snapshot))
@@ -75,16 +91,18 @@ def _write_residency_snapshot(snapshot: ResidencySnapshot, path: Path) -> None:
 
 
 @contextmanager
-def _publish_residency(residency: "GuardResidency", path: Path):
+def _publish_residency(
+    residency: "GuardResidency", path: Path, *, guard_endpoint: str | None = None
+):
     """Publish full cuts every second to a private volume owned by this service."""
     stop = Event()
-    _write_residency_snapshot(residency.snapshot(), path)
+    _write_residency_snapshot(residency.snapshot(guard_endpoint), path)
 
     def publish() -> None:
         failing = False
         while not stop.wait(1):
             try:
-                _write_residency_snapshot(residency.snapshot(), path)
+                _write_residency_snapshot(residency.snapshot(guard_endpoint), path)
             except RuntimeError:
                 return  # The Guard closes residency when it can no longer serve.
             except OSError:
@@ -181,7 +199,9 @@ class GuardResidency:
                     if current is not None and current[1] == generation:
                         self._drop(native_hash)
 
-    def snapshot(self) -> ResidencySnapshot:
+    def snapshot(
+        self, guard_endpoint: str | None = None
+    ) -> ResidencySnapshot | _ConfirmedSnapshot:
         """Read one immutable view without touching the Guard's cache core."""
         with self._lock:
             if self._closed:
@@ -191,16 +211,41 @@ class GuardResidency:
             confirmed = self._confirmed.copy()
             batches = tuple(self._batches)
         rows = []
+        copy_rows = []
         for source, members in batches:
             hashes = tuple(
                 h
                 for h, generation in members
-                if h in confirmed and confirmed[h][1] == generation
+                if (copy := confirmed.get(h)) is not None and copy[1] == generation
             )
-            if hashes:
+            if not hashes:
+                continue
+            if guard_endpoint is None:
                 rows.append(
                     ResidencyBatch(source.source_id, source.source_incarnation, hashes)
                 )
+            elif isinstance(source, _SourceBinding):
+                copy_rows.append(
+                    _ConfirmedBatch(
+                        source_id=source.source_id,
+                        source_incarnation=source.source_incarnation,
+                        endpoint=source.endpoint,
+                        incarnation=source.incarnation,
+                        rank=source.rank,
+                        copies=tuple(
+                            _ConfirmedCopy(h, confirmed[h][0].hex(), confirmed[h][1])
+                            for h in hashes
+                        ),
+                    )
+                )
+        if guard_endpoint is not None:
+            return _ConfirmedSnapshot(
+                self.guard_incarnation,
+                guard_endpoint,
+                sequence,
+                self.compatibility_digest,
+                tuple(copy_rows),
+            )
         return ResidencySnapshot(self.guard_incarnation, sequence, tuple(rows))
 
     def close(self) -> None:

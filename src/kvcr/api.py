@@ -4,6 +4,7 @@
 
 import contextlib
 import logging
+import os
 from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING
 
@@ -95,6 +96,28 @@ class KVCR:
             raise ValueError(
                 "KVCR primary requires a callable key_adapter.encode_to_router()"
             )
+        remote = backend_configs.remote_fw_dram
+        digests = {
+            digest
+            for digest in (
+                os.environ.get("KVCR_COMPATIBILITY_DIGEST"),
+                remote.compatibility_digest,
+                guard_config.compatibility_digest if guard_config else None,
+            )
+            if digest is not None
+        }
+        if any(not digest.strip() for digest in digests):
+            raise ValueError("KVCR compatibility digest must not be blank")
+        if len(digests) > 1:
+            raise ValueError("conflicting KVCR compatibility digests")
+        digest = next(iter(digests), None)
+        if digest != remote.compatibility_digest:
+            backend_configs = msgspec.structs.replace(
+                backend_configs,
+                remote_fw_dram=msgspec.structs.replace(
+                    remote, compatibility_digest=digest
+                ),
+            )
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None
         core: _KVCRCore | None = None
@@ -133,6 +156,14 @@ class KVCR:
             raise
         self._core = core
         self._pool_hold = pool_hold
+        if digest is not None and (control := bindings.framework_control) is not None:
+            endpoint = control.endpoint
+            if isinstance(endpoint, str) and endpoint:
+                logger.info(
+                    "KVCR peer identity: control_endpoint=%s peer_incarnation=%s",
+                    endpoint,
+                    self.peer_incarnation,
+                )
 
     @property
     def config(self) -> KVCRConfig:

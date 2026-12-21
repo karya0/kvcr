@@ -776,7 +776,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--inventory-sink-path", help="append inventory and ACK JSONL")
     parser.add_argument("--residency-config", type=Path, help="producer bindings")
-    parser.add_argument("--residency-snapshot-path", type=Path, help="snapshot file")
+    residency_output = parser.add_mutually_exclusive_group()
+    residency_output.add_argument(
+        "--residency-snapshot-path", type=Path, help="snapshot file"
+    )
+    residency_output.add_argument(
+        "--residency-copy-feed-path", type=Path, help="Guard-local confirmed-copy file"
+    )
     parser.add_argument(
         "--disable-hugepages",
         action="store_true",
@@ -798,8 +804,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--control-port must be between 1 and 65535")
     if args.control_advertise_host is not None and not capacity_only:
         parser.error("--control-advertise-host requires --control-port")
-    if bool(args.residency_config) != bool(args.residency_snapshot_path):
-        parser.error("--residency-config and --residency-snapshot-path are paired")
+    if bool(args.residency_config) != bool(
+        args.residency_snapshot_path or args.residency_copy_feed_path
+    ):
+        parser.error(
+            "--residency-config and exactly one residency output path are paired"
+        )
     if args.residency_config and not args.control_advertise_host:
         parser.error("Guard residency requires --control-advertise-host")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
@@ -898,8 +908,17 @@ def main() -> None:
                     args.pool_sizes_bytes,
                     _DEFAULT_JOURNAL_BYTES,
                 )
+                guard_endpoint = None
+                if args.residency_copy_feed_path is not None:
+                    control = server._registry._guards[0]._control
+                    assert control is not None and control.endpoint is not None
+                    guard_endpoint = control.endpoint
                 with (
-                    _publish_residency(residency, args.residency_snapshot_path)
+                    _publish_residency(
+                        residency,
+                        args.residency_copy_feed_path or args.residency_snapshot_path,
+                        guard_endpoint=guard_endpoint,
+                    )
                     if residency is not None
                     else contextlib.nullcontext()
                 ):

@@ -366,3 +366,39 @@ def test_snapshot_publisher_resumes_after_transient_write_failure(
     with _publish_residency(residency, path):
         assert recovered.wait(5)
     assert json.loads(path.read_text())["sequence"] >= 3
+
+
+def test_copy_feed_binds_confirmed_generation_to_physical_source(monkeypatch, tmp_path):
+    pair = _Pair()
+    worker, guard = pair.source, pair.target
+    native_id = 10944118617442981928  # An unsigned native ID from the r24 capture.
+    key = BlockKey(native_id.to_bytes(8, "big") + bytes(24) + b"\0\0\0\1")
+    _producer(worker, key)
+    residency = _bind(pair, tmp_path, worker)
+    reports = _record_hint_results(monkeypatch, guard.kvcr)
+    _copy(pair, reports, native_id)
+
+    path = tmp_path / "feed.json"
+    endpoint = guard.control.endpoint
+    with _publish_residency(residency, path, guard_endpoint=endpoint):
+        cut = json.loads(path.read_bytes())
+    assert cut["guard_endpoint"] == endpoint
+    assert cut["guard_incarnation"] == guard.kvcr.peer_incarnation
+    assert cut["compatibility_digest"] == _DIGEST
+    assert cut["sources"] == [
+        {
+            **_binding(worker),
+            "rank": 0,
+            "copies": [{"native_id": native_id, "key": key.hex(), "generation": 1}],
+        },
+    ]
+
+    _invalidate(guard, native_id)
+    assert not residency.snapshot(endpoint).sources
+    _copy(pair, reports, native_id)
+    next_cut = residency.snapshot(endpoint)
+    assert next_cut.sequence > cut["sequence"]
+    assert next_cut.sources[0].copies[0].generation == 2
+    residency.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        residency.snapshot(endpoint)
