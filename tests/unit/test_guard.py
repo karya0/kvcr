@@ -30,7 +30,6 @@ from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChanne
 from kvcr.runtime.core import _BlockRecord
 from kvcr.runtime.progress import _KVCRProgress
 from kvcr.service import guard as guard_module
-from kvcr.service import server
 from kvcr.service.guard import (
     _Command,
     _Guard,
@@ -48,7 +47,7 @@ from kvcr.service.recovery_journal import (
     _RecoveryBlock,
     _RecoveryMirror,
 )
-from kvcr.types import BlockKey, CacheTier, InventoryEvent, RegionDescriptor
+from kvcr.types import BlockKey, RegionDescriptor
 
 _TEST_SPEC = KVCRPoolSpec(
     pool_id="pool_0",
@@ -724,56 +723,6 @@ def test_claim_preparation_failure_closes_transport(monkeypatch) -> None:
     assert guard._serving is False
     # The service's budget reaches the Guard core; the default stays None.
     assert guard_module._KVCRCore.call_args.args[0].startup_timeout_seconds == 600
-
-
-def test_stalled_inventory_write_does_not_block_the_core_or_close(
-    monkeypatch, tmp_path
-):
-    entered, release = threading.Event(), threading.Event()
-    render = guard_module._JsonlInventorySink._line
-
-    def stall(sink, event):
-        entered.set()
-        release.wait(10)
-        return render(sink, event)
-
-    monkeypatch.setattr(guard_module._JsonlInventorySink, "_line", stall)
-    monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 1)
-    sink = guard_module._JsonlInventorySink(str(tmp_path / "inventory.jsonl"), 0)
-    event = InventoryEvent((BlockKey(b"k"),), CacheTier.LOCAL_G2, False)
-    try:
-        sink(event)
-        assert entered.wait(5)
-        sink(event)
-        sink(event)
-        sink.close()
-        assert sink.dropped == 1
-        assert sink.lost_at_close == 2  # one writing, one queued
-    finally:
-        release.set()
-        sink._thread.join(timeout=5)
-    assert not sink._thread.is_alive()
-
-
-@pytest.mark.parametrize("before_service_start", [True, False])
-def test_inventory_rejects_fifo(tmp_path, before_service_start):
-    path = tmp_path / "inventory.fifo"
-    os.mkfifo(path)
-    if before_service_start:
-        with pytest.raises(ValueError, match="FIFO"):
-            server._PoolRegistry(
-                tmp_path, 1, (1 << 20,), 4096, None, inventory_sink_path=str(path)
-            )
-        return
-
-    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    try:
-        sink = guard_module._JsonlInventorySink(str(path), 0)
-        sink(InventoryEvent((BlockKey(b"k"),), CacheTier.LOCAL_G2, False))
-        sink.close()
-        assert sink.failed == 1 and os.read(reader, 1) == b""
-    finally:
-        os.close(reader)
 
 
 @pytest.mark.parametrize(

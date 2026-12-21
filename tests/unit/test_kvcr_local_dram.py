@@ -115,9 +115,7 @@ def test_local_deposit_deduplicates_and_evicts_fifo(monkeypatch, caplog, history
         agent,
         local,
         2,
-        lambda event: events.append(
-            InventoryEvent(event.keys, event.tier, event.removed)
-        ),
+        events.append,
         policy=policy,
         framework_regions=[_buffer_region(primary, len(local) // 2)],
     )
@@ -244,9 +242,7 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     journal.publish.return_value = True
     _attach_journal(kvcr._core._local_dram._pools, journal)
     events = []
-    kvcr._core._inventory_sink_callback = lambda event: events.append(
-        InventoryEvent(event.keys, event.tier, event.removed)
-    )
+    kvcr._core._inventory_sink_callback = events.append
     key = BlockKey(b"layered")
     layout = ["swa:a", "swa:b", "swa:c"]
     first = kvcr.deposit({key: [_mem_descriptor(0, "swa:a")]}, expected_layout=layout)

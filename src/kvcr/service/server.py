@@ -87,7 +87,6 @@ class _PoolRegistry:
         compatibility_digest: str | None,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
-        inventory_sink_path: str | None = None,
         control: tuple[str, int, str | None] | None = None,
         residency: GuardResidency | None = None,
     ) -> None:
@@ -95,12 +94,6 @@ class _PoolRegistry:
             raise ValueError("a capacity-only Guard service runs exactly one Guard")
         if residency is not None and control is None:
             raise ValueError("Guard residency requires a capacity-only Guard")
-        if inventory_sink_path:
-            with contextlib.suppress(OSError):
-                if stat.S_ISFIFO(os.stat(inventory_sink_path).st_mode):
-                    raise ValueError(
-                        f"inventory sink must not be a FIFO: {inventory_sink_path}"
-                    )
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
@@ -134,7 +127,6 @@ class _PoolRegistry:
                         refusing=self._refusing.is_set,
                         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
                         startup_timeout_seconds=startup_timeout_seconds,
-                        inventory_sink_path=inventory_sink_path,
                         control=control,
                         residency=residency,
                     )
@@ -556,7 +548,6 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
-        inventory_sink_path: str | None = None,
         control: tuple[str, int, str | None] | None = None,
         residency: GuardResidency | None = None,
     ) -> None:
@@ -583,7 +574,6 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
-            inventory_sink_path,
             control,
             residency,
         )
@@ -774,13 +764,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=int(_STARTUP_TIMEOUT_SECONDS),
         help="Guard core preparation and startup budget (default: %(default)s s)",
     )
-    parser.add_argument("--inventory-sink-path", help="append inventory and ACK JSONL")
     parser.add_argument("--residency-config", type=Path, help="producer bindings")
-    residency_output = parser.add_mutually_exclusive_group()
-    residency_output.add_argument(
-        "--residency-snapshot-path", type=Path, help="snapshot file"
-    )
-    residency_output.add_argument(
+    parser.add_argument(
         "--residency-copy-feed-path", type=Path, help="Guard-local confirmed-copy file"
     )
     parser.add_argument(
@@ -802,16 +787,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("require one Guard in capacity mode or at least one in claim mode")
     if capacity_only and not 1 <= args.control_port <= 65535:
         parser.error("--control-port must be between 1 and 65535")
-    if args.control_advertise_host is not None and not capacity_only:
-        parser.error("--control-advertise-host requires --control-port")
-    if bool(args.residency_config) != bool(
-        args.residency_snapshot_path or args.residency_copy_feed_path
-    ):
+    residency_args = (
+        args.control_advertise_host,
+        args.residency_config,
+        args.residency_copy_feed_path,
+    )
+    if capacity_only and not all(residency_args):
         parser.error(
-            "--residency-config and exactly one residency output path are paired"
+            "capacity mode requires --control-advertise-host, --residency-config "
+            "and --residency-copy-feed-path"
         )
-    if args.residency_config and not args.control_advertise_host:
-        parser.error("Guard residency requires --control-advertise-host")
+    if not capacity_only and any(arg is not None for arg in residency_args):
+        parser.error("residency and --control-advertise-host require --control-port")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):
@@ -889,7 +876,6 @@ def main() -> None:
                         else None
                     ),
                     startup_timeout_seconds=args.startup_timeout_seconds,
-                    inventory_sink_path=args.inventory_sink_path,
                     control=None
                     if args.control_port is None
                     else (
@@ -908,20 +894,17 @@ def main() -> None:
                     args.pool_sizes_bytes,
                     _DEFAULT_JOURNAL_BYTES,
                 )
-                guard_endpoint = None
-                if args.residency_copy_feed_path is not None:
-                    control = server._registry._guards[0]._control
-                    assert control is not None and control.endpoint is not None
-                    guard_endpoint = control.endpoint
-                with (
-                    _publish_residency(
-                        residency,
-                        args.residency_copy_feed_path or args.residency_snapshot_path,
-                        guard_endpoint=guard_endpoint,
-                    )
-                    if residency is not None
-                    else contextlib.nullcontext()
-                ):
+                with contextlib.ExitStack() as stack:
+                    if residency is not None:
+                        control = server._registry._guards[0]._control
+                        assert control is not None and control.endpoint is not None
+                        stack.enter_context(
+                            _publish_residency(
+                                residency,
+                                args.residency_copy_feed_path,
+                                guard_endpoint=control.endpoint,
+                            )
+                        )
                     server.serve_forever()
             except _ShutdownRequested:
                 pass

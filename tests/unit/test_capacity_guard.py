@@ -25,7 +25,7 @@ from kvcr.backends.remote_ops import (
 from kvcr.hints.hint_handler import _HintFetch, _IndependentHintHandler, _PendingHint
 from kvcr.hints.results import HintResult, HintStatus
 from kvcr.service import residency as residency_module
-from kvcr.service.guard import _FirstWriterGate, _JsonlInventorySink
+from kvcr.service.guard import _FirstWriterGate
 from kvcr.service.residency import (
     GuardResidency,
     ResidencySource,
@@ -62,39 +62,9 @@ def _offer(incarnation="i1", layouts=_LAYOUT, digest=_DIGEST, endpoint="tcp://w:
     )
 
 
-def test_capacity_gate_holds_first_writer_and_checks_new_incarnations():
-    channel = FakeBytesControl("tcp://guard:1", answers=False)
-    gate = _FirstWriterGate(channel)
-    # Control messages received before the first writer must never be replayed.
-    metadata = msgspec.msgpack.encode(_TargetMetadata())
-    channel.incoming.extend(
-        [metadata, _offer(endpoint=None), _offer(layouts=[("", 64)])]
-    )
-    assert not gate.take_first_writer(lambda layouts: layouts == _LAYOUT)
-    channel.incoming.append(_offer())
-    assert gate.take_first_writer(lambda layouts: layouts == _LAYOUT)
-    # A restarted peer must supply its terms and cannot change its refusal.
-    bare = _offer(layouts=None, digest=None)
-    channel.incoming.extend(
-        [
-            bare,
-            _offer("i2", layouts=None),
-            _offer("i2", digest="other"),
-            _offer("i2"),
-            _offer("i3", digest=None),
-            metadata,
-        ]
-    )
-    assert [message for message, _ in gate.recv()] == [
-        _offer(),
-        bare,
-        _offer("i3", digest=None),
-        metadata,
-    ]
-
-
 def _key(native_hash, group=0):
-    return BlockKey(native_hash.to_bytes(8, "big") + f"group-{group}".encode())
+    encoded = native_hash.to_bytes(8, "big")
+    return BlockKey(encoded + encoded + group.to_bytes(4, "big"))
 
 
 def _producer(peer, *keys):
@@ -118,7 +88,7 @@ def _binding(peer):
     }
 
 
-def _bind(pair, tmp_path, *producers, vllm_group_count=None):
+def _bind(pair, tmp_path, *producers, vllm_group_count=1):
     config = tmp_path / "sources.json"
     sources = [_binding(peer) for peer in producers]
     if vllm_group_count is not None:
@@ -130,7 +100,7 @@ def _bind(pair, tmp_path, *producers, vllm_group_count=None):
     residency = target._guard_residency = _load_residency(config)
     gate = _FirstWriterGate(pair.target.control, residency)
     gate._initialized = True
-    gate.pool_layouts, gate.compatibility_digest = _LAYOUT, _DIGEST
+    gate.pool_layouts = _LAYOUT
     target._remote_fw_dram._control = target.framework_control = gate
     target._remote_fw_dram._dangling_ops.incarnation = residency.guard_incarnation
     return residency
@@ -164,6 +134,7 @@ def _invalidate(peer, *hashes):
     [
         (None, _DIGEST, None),
         ("old", _DIGEST, Reason.SOURCE_RESTARTED),
+        (None, None, Reason.LAYOUT_MISMATCH),
         (None, "other", Reason.LAYOUT_MISMATCH),
     ],
 )
@@ -175,28 +146,10 @@ def test_bound_guard_publishes_and_serves_confirmed_bytes(
     _producer(worker, _key(1), _key(2))
     residency = _bind(pair, tmp_path, worker)
     reports = _record_hint_results(monkeypatch, guard.kvcr)
-    path = tmp_path / "inventory.jsonl"
-    sink = _JsonlInventorySink(str(path), 0)
-    guard.kvcr._core._hint_ack_sink = sink.ack
-    guard.kvcr._core._inventory_sink_callback = sink
-    try:
-        _copy(pair, reports, 1, 2, 999)
-        _invalidate(guard, 2)
-    finally:
-        sink.close()
-    events = [json.loads(line) for line in path.read_text().splitlines()]
-    (ack,) = [row for row in events if row.get("kind") == "hint_completed"]
-    assert ack["block_hashes"] == [1, 2]
-    assert {
-        h for row in events if row.get("removed") is False for h in row["block_hashes"]
-    } == {1, 2}
-    assert [row["keys"] for row in events if row.get("removed")] == [[_key(2).hex()]]
-    cut = tmp_path / "cut.json"
-    with _publish_residency(residency, cut):
-        snapshot = json.loads(cut.read_bytes())
-    assert snapshot["sources"] == [
-        {"source_id": "source", "source_incarnation": "source-owner", "hashes": [1]}
-    ]
+    _copy(pair, reports, 1, 2, 999)
+    _invalidate(guard, 2)
+    snapshot = residency.snapshot(guard.control.endpoint)
+    assert [row.complete_native_ids for row in snapshot.sources] == [(1,)]
 
     _invalidate(worker, 1)
     assert worker.kvcr.query((_key(1),)) == [_MISS]
@@ -206,7 +159,7 @@ def test_bound_guard_publishes_and_serves_confirmed_bytes(
     )
     advice = _router_hint(guard.control.endpoint, (1,))
     advice.actions[0].payload["source_incarnation"] = (
-        incarnation or snapshot["guard_incarnation"]
+        incarnation or snapshot.guard_incarnation
     )
     worker.kvcr.submit_hint(advice, "read")
     guard.agent.state = "DONE"
@@ -222,19 +175,23 @@ def test_bound_guard_publishes_and_serves_confirmed_bytes(
 
 def test_bound_gate_checks_source_digest_and_layout_on_every_offer():
     channel = FakeBytesControl("tcp://guard:1", answers=False)
+    source = ResidencySource("worker", "owner", "tcp://w:1", "i1")
     residency = GuardResidency(
         "guard",
-        {("tcp://w:1", "i1"): ResidencySource("worker", "owner")},
+        {("tcp://w:1", "i1"): source},
         compatibility_digest=_DIGEST,
     )
     gate = _FirstWriterGate(channel, residency)
     invalid = [_offer("old"), _offer(digest=None)]
-    channel.incoming.extend(invalid)
-    assert not gate.take_first_writer(lambda _: True)
+    metadata = msgspec.msgpack.encode(_TargetMetadata())
+    channel.incoming.extend(
+        [metadata, _offer(endpoint=None), *invalid, _offer(layouts=[("", 8)])]
+    )
+    assert not gate.take_first_writer(lambda layouts: layouts == _LAYOUT)
     channel.incoming.append(_offer())
     assert gate.take_first_writer(lambda _: True)
-    channel.incoming.extend([*invalid, _offer(layouts=[("", 8)])])
-    assert [message for message, _ in gate.recv()] == [_offer()]
+    channel.incoming.extend([*invalid, _offer(layouts=[("", 8)]), metadata])
+    assert [message for message, _ in gate.recv()] == [_offer(), metadata]
 
 
 def test_local_hit_does_not_reassign_another_producers_copy(monkeypatch, tmp_path):
@@ -250,13 +207,15 @@ def test_local_hit_does_not_reassign_another_producers_copy(monkeypatch, tmp_pat
     pair.offsets[0] = [0, 0]
     pair.delivered.clear()
     _copy(pair, reports, 1, 2)
-    assert [(row.source_id, row.hashes) for row in residency.snapshot().sources] == [
+    snapshot = residency.snapshot(pair.target.control.endpoint)
+    assert [(row.source_id, row.complete_native_ids) for row in snapshot.sources] == [
         (first.name, (1,)),
         (second.name, (2,)),
     ]
     _invalidate(pair.target, 1)
     _copy(pair, reports, 1)
-    assert all(row.source_id == second.name for row in residency.snapshot().sources)
+    snapshot = residency.snapshot(pair.target.control.endpoint)
+    assert {row.source_id for row in snapshot.sources} == {second.name}
 
 
 def test_ambiguous_native_hash_withdraws_the_published_copy(monkeypatch, tmp_path):
@@ -266,12 +225,12 @@ def test_ambiguous_native_hash_withdraws_the_published_copy(monkeypatch, tmp_pat
     residency = _bind(pair, tmp_path, worker)
     reports = _record_hint_results(monkeypatch, pair.target.kvcr)
     _copy(pair, reports, 1)
-    assert residency.snapshot().sources
+    assert residency.snapshot(pair.target.control.endpoint).sources
     _invalidate(worker, 1)
     _producer(worker, _key(1, group=1))
     _copy(pair, reports, 1)
     assert pair.target.kvcr.query((_key(1), _key(1, group=1))) == [_HIT, _HIT]
-    assert not residency.snapshot().sources
+    assert not residency.snapshot(pair.target.control.endpoint).sources
 
 
 def test_source_restart_between_offer_and_pull_never_publishes(monkeypatch, tmp_path):
@@ -292,7 +251,7 @@ def test_source_restart_between_offer_and_pull_never_publishes(monkeypatch, tmp_
     reports = _record_hint_results(monkeypatch, pair.target.kvcr)
     _copy(pair, reports, 1)
     assert reports[-1].status is HintStatus.FAILED
-    assert not residency.snapshot().sources
+    assert not residency.snapshot(pair.target.control.endpoint).sources
 
 
 def test_local_hit_before_settlement_cannot_claim_fill_provenance(tmp_path):
@@ -302,8 +261,7 @@ def test_local_hit_before_settlement_cannot_claim_fill_provenance(tmp_path):
     incarnation = guard.kvcr.peer_incarnation
     residency = _bind(pair, tmp_path, guard)
     source = residency.source(guard.control.endpoint, incarnation)
-    core, acks = guard.kvcr._core, []
-    core._hint_ack_sink = lambda _, hashes: acks.append(hashes)
+    core = guard.kvcr._core
     pending = _PendingHint(
         HintResult("copy", "kv.prefetch", HintStatus.ACCEPTED, failures={}),
         2,
@@ -320,28 +278,29 @@ def test_local_hit_before_settlement_cannot_claim_fill_provenance(tmp_path):
         HintResult("hit", "kv.prefetch", HintStatus.ACCEPTED, failures={}),
         1,
         None,
-        residency_source=ResidencySource("second", "second-owner"),
+        residency_source=msgspec.structs.replace(source, source_id="second"),
     )
     handler._complete(_HintFetch(local_hit, {1: _key(1)}), {_key(1): ok})
-    assert not residency.snapshot().sources
+    assert not residency.snapshot(pair.target.control.endpoint).sources
     _invalidate(guard, 1)
     handler._complete(_HintFetch(pending, {2: _key(2)}), {_key(2): ok})
-    assert acks == [(1,), (2,)]
-    assert [(row.source_id, row.hashes) for row in residency.snapshot().sources] == [
+    snapshot = residency.snapshot(pair.target.control.endpoint)
+    assert [(row.source_id, row.complete_native_ids) for row in snapshot.sources] == [
         (source.source_id, (2,)),
     ]
 
 
-def test_snapshot_batch_eviction_bounds_both_indexes(monkeypatch):
+def test_copy_feed_cap_counts_only_live_entries(monkeypatch):
     monkeypatch.setattr(residency_module, "_MAX_HASHES", 2)
-    source = ResidencySource("worker", "owner")
+    source = ResidencySource("worker", "owner", "tcp://w:1", "i1", vllm_group_count=1)
     residency = GuardResidency("guard", {}, compatibility_digest=_DIGEST)
     residency.confirm(source, ((1, _key(1)), (2, _key(2))))
     residency.remove((_key(2),))
     residency.confirm(source, ((2, _key(2)),))
-    assert set(residency._confirmed) == {2}
-    assert set(residency._hash_by_key) == {_key(2)}
-    assert [row.hashes for row in residency.snapshot().sources] == [(2,)]
+    assert residency.snapshot("guard").sources[0].complete_native_ids == (1, 2)
+    residency.confirm(source, ((3, _key(3)),))
+    assert set(residency._hash_by_key) == {_key(2), _key(3)}
+    assert residency.snapshot("guard").sources[0].complete_native_ids == (2, 3)
 
 
 def test_snapshot_publisher_resumes_after_transient_write_failure(
@@ -360,7 +319,7 @@ def test_snapshot_publisher_resumes_after_transient_write_failure(
 
     monkeypatch.setattr(residency_module, "_write_residency_snapshot", flaky_write)
     path = tmp_path / "cut.json"
-    with _publish_residency(residency, path):
+    with _publish_residency(residency, path, guard_endpoint="guard"):
         assert recovered.wait(5)
     assert json.loads(path.read_text())["sequence"] >= 3
 

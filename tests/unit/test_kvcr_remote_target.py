@@ -266,7 +266,7 @@ def test_remote_fetch_uses_local_then_framework_sources(action_type) -> None:
     assert [(meta.block_key, source) for meta, source in policy.ingested] == [
         (key, CacheTier.REMOTE_G2) for key in keys
     ]
-    assert events == [InventoryEvent(keys, CacheTier.LOCAL_G2, False, (123, 123))]
+    assert events == [InventoryEvent(keys, CacheTier.LOCAL_G2, False)]
     assert all(
         success
         for _, success in target.release(
@@ -465,9 +465,7 @@ def test_remote_fetch_timeout_preserves_committed_local_piece(queued_success) ->
     result = dict(_poll_until(target, bool))[cached][key]
     assert result.success and primary.raw[:16] == b"a" * 16
     assert events == (
-        [InventoryEvent((key,), CacheTier.LOCAL_G2, False, (123,))]
-        if queued_success
-        else []
+        [InventoryEvent((key,), CacheTier.LOCAL_G2, False)] if queued_success else []
     )
     if not queued_success:
         agent.notifs["source"] = [
@@ -477,7 +475,7 @@ def test_remote_fetch_timeout_preserves_committed_local_piece(queued_success) ->
         retry = target.deposit({key: [_mem_descriptor(1, label="p:b")]})
         assert dict(_poll_until(target, bool))[retry][key].success
     assert local.raw == primary.raw
-    assert events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False, (123,))]
+    assert events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]
 
 
 @pytest.fixture
@@ -618,7 +616,7 @@ def test_remote_staging_commits_available_keys(monkeypatch, caplog) -> None:
         (QueryStatus.MISS, None),
         (QueryStatus.MISS, None),
     ]
-    assert events == [InventoryEvent(available, CacheTier.LOCAL_G2, False, (123, 123))]
+    assert events == [InventoryEvent(available, CacheTier.LOCAL_G2, False)]
     (fetched,) = [
         r for r in _key_history(caplog) if r["event"] == "remote_fetch_completed"
     ]

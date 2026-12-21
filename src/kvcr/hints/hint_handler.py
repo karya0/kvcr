@@ -420,32 +420,23 @@ class _IndependentHintHandler(_HintHandler):
         if pending.remaining:
             return
         core = self._core
-        ack = core._hint_ack_sink
-        if ack is not None or pending.residency_source is not None:
-            # Exclude evictions, reused hashes and ambiguous hashes at settle.
-            # Residency additionally requires a readable DRAM copy.
+        if pending.residency_source is not None:
             with core._state_lock:
                 index = core._block_hash_map
-                held = tuple(
-                    (h, key) for h, key in pending.completed if index.get(h) == key
+                readable = core._local_dram._pools._source_state.index
+                # Count only this hint's actual, still-readable fills.
+                core._guard_residency.confirm(
+                    pending.residency_source,
+                    tuple(
+                        (h, key)
+                        for h, key in pending.completed
+                        if index.get(h) == key
+                        and key in pending.filled_residencies
+                        and readable.get(key)
+                        and core._block_record_map[key].local_dram
+                        is pending.filled_residencies[key]
+                    ),
                 )
-                if pending.residency_source is not None:
-                    readable = core._local_dram._pools._source_state.index
-                    # A local hit can succeed before the writer's other groups
-                    # settle. Only this hint's actual, still-resident fills count.
-                    core._guard_residency.confirm(
-                        pending.residency_source,
-                        tuple(
-                            (h, key)
-                            for h, key in held
-                            if key in pending.filled_residencies
-                            and readable.get(key)
-                            and core._block_record_map[key].local_dram
-                            is pending.filled_residencies[key]
-                        ),
-                    )
-            if ack is not None and held:
-                ack(receipt, tuple(h for h, _ in held))
         core._hints_dispatcher.report(
             msgspec.structs.replace(
                 receipt,

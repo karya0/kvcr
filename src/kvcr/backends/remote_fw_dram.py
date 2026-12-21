@@ -1049,6 +1049,8 @@ class _RemoteFWDram:
             return
         expected = payload.source_incarnation
         residency = self._kvcr._guard_residency
+        # Capacity Guard startup requires residency. Ordinary peers and claim
+        # mode still accept requests that do not quote an incarnation.
         if (residency is not None or expected is not None) and (
             expected != self._dangling_ops.incarnation
         ):

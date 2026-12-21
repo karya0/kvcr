@@ -6,7 +6,7 @@ import logging
 import os
 import tempfile
 import uuid
-from collections import deque
+from collections import OrderedDict
 from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,31 +22,18 @@ _MAX_HASHES = 16_384
 _Nonempty = Annotated[str, msgspec.Meta(min_length=1)]
 
 
-class ResidencySource(msgspec.Struct, frozen=True):
+class ResidencySource(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """Source identity and publisher incarnation from the router integration."""
 
     source_id: _Nonempty
     source_incarnation: _Nonempty
-
-
-class ResidencyBatch(ResidencySource):
-    hashes: tuple[int, ...]
-
-
-class ResidencySnapshot(msgspec.Struct, frozen=True):
-    guard_incarnation: str
-    sequence: int
-    sources: tuple[ResidencyBatch, ...]
-
-
-class _SourceBinding(ResidencySource, forbid_unknown_fields=True):
     endpoint: _Nonempty
     incarnation: _Nonempty
     rank: Annotated[int, msgspec.Meta(ge=0, le=2**32 - 1)] = 0
     vllm_group_count: Annotated[int, msgspec.Meta(ge=1)] | None = None
 
 
-class _ConfirmedBatch(_SourceBinding, kw_only=True):
+class _ConfirmedBatch(ResidencySource, kw_only=True):
     complete_native_ids: tuple[int, ...]
 
 
@@ -60,7 +47,7 @@ class _ConfirmedSnapshot(msgspec.Struct, frozen=True):
 
 class _ResidencyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     compatibility_digest: _Nonempty
-    sources: Annotated[tuple[_SourceBinding, ...], msgspec.Meta(min_length=1)]
+    sources: Annotated[tuple[ResidencySource, ...], msgspec.Meta(min_length=1)]
 
 
 def _load_residency(path: Path) -> "GuardResidency":
@@ -73,9 +60,7 @@ def _load_residency(path: Path) -> "GuardResidency":
     )
 
 
-def _write_residency_snapshot(
-    snapshot: ResidencySnapshot | _ConfirmedSnapshot, path: Path
-) -> None:
+def _write_residency_snapshot(snapshot: _ConfirmedSnapshot, path: Path) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         try:
             file.write(msgspec.json.encode(snapshot))
@@ -86,9 +71,7 @@ def _write_residency_snapshot(
 
 
 @contextmanager
-def _publish_residency(
-    residency: "GuardResidency", path: Path, *, guard_endpoint: str | None = None
-):
+def _publish_residency(residency: "GuardResidency", path: Path, *, guard_endpoint: str):
     """Publish full cuts every second to a private volume owned by this service."""
     stop = Event()
     _write_residency_snapshot(residency.snapshot(guard_endpoint), path)
@@ -123,7 +106,7 @@ class GuardResidency:
     Bindings are supplied by the trusted integration for this Guard lifetime.
     An endpoint or a KVCR process incarnation alone is not a router identity.
     Consumers poll snapshots and must expire a Guard that stops answering.
-    Retention is bounded by the number of hash entries in recent confirmations.
+    Retention is bounded by the number of live confirmed entries.
     """
 
     def __init__(
@@ -136,15 +119,13 @@ class GuardResidency:
         self.guard_incarnation = guard_incarnation
         self.compatibility_digest = compatibility_digest
         self._sources = dict(sources)
-        self._batch_entries = 0
         self._lock = Lock()
         self._closed = False
-        self._sequence = self._generation = 0
-        self._confirmed: dict[int, tuple[BlockKey, int]] = {}
-        self._hash_by_key: dict[BlockKey, int] = {}
-        self._batches: deque[tuple[ResidencySource, tuple[tuple[int, int], ...]]] = (
-            deque()
+        self._sequence = 0
+        self._confirmed: OrderedDict[int, tuple[BlockKey, ResidencySource]] = (
+            OrderedDict()
         )
+        self._hash_by_key: dict[BlockKey, int] = {}
 
     def source(
         self, endpoint: str | None, incarnation: str | None
@@ -172,90 +153,60 @@ class GuardResidency:
         self, source: ResidencySource, blocks: tuple[tuple[int, BlockKey], ...]
     ) -> None:
         """Record fills from this source once, when their independent hint settles."""
-        if not blocks or len(blocks) > _MAX_HASHES:
+        # The transfer protocol resolves one key per hash. Only a verified
+        # single-group vLLM layout can establish that the copy is complete.
+        if not blocks or source.vllm_group_count != 1:
             return
         with self._lock:
             if self._closed:
                 return
-            members = []
             for native_hash, key in blocks:
                 self._drop(native_hash)
-                self._generation += 1
-                self._confirmed[native_hash] = (key, self._generation)
+                # vLLM appends the group index as four big-endian bytes.
+                if (
+                    len(key) < 12
+                    or key[-4:] != bytes(4)
+                    or int.from_bytes(key[-12:-4], "big") != native_hash
+                ):
+                    continue
+                self._confirmed[native_hash] = (key, source)
                 self._hash_by_key[key] = native_hash
-                members.append((native_hash, self._generation))
-            self._batches.append((source, tuple(sorted(members))))
-            self._batch_entries += len(members)
-            while self._batch_entries > _MAX_HASHES:
-                _, evicted = self._batches.popleft()
-                self._batch_entries -= len(evicted)
-                for native_hash, generation in evicted:
-                    current = self._confirmed.get(native_hash)
-                    if current is not None and current[1] == generation:
-                        self._drop(native_hash)
+                if len(self._confirmed) > _MAX_HASHES:
+                    _, (old_key, _) = self._confirmed.popitem(last=False)
+                    del self._hash_by_key[old_key]
 
-    def snapshot(
-        self, guard_endpoint: str | None = None
-    ) -> ResidencySnapshot | _ConfirmedSnapshot:
+    def snapshot(self, guard_endpoint: str) -> _ConfirmedSnapshot:
         """Read one immutable view without touching the Guard's cache core."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("Guard residency is closed")
             self._sequence += 1
             sequence = self._sequence
-            confirmed = self._confirmed.copy()
-            batches = tuple(self._batches)
-        rows = []
-        copy_rows = []
-        for source, members in batches:
-            hashes = tuple(
-                h
-                for h, generation in members
-                if (copy := confirmed.get(h)) is not None and copy[1] == generation
-            )
-            if not hashes:
-                continue
-            if guard_endpoint is None:
-                rows.append(
-                    ResidencyBatch(source.source_id, source.source_incarnation, hashes)
+            confirmed = tuple(self._confirmed.items())
+        by_source: dict[ResidencySource, list[int]] = {}
+        for native_hash, (_, source) in confirmed:
+            by_source.setdefault(source, []).append(native_hash)
+        return _ConfirmedSnapshot(
+            self.guard_incarnation,
+            guard_endpoint,
+            sequence,
+            self.compatibility_digest,
+            tuple(
+                _ConfirmedBatch(
+                    source_id=source.source_id,
+                    source_incarnation=source.source_incarnation,
+                    endpoint=source.endpoint,
+                    incarnation=source.incarnation,
+                    rank=source.rank,
+                    vllm_group_count=source.vllm_group_count,
+                    complete_native_ids=tuple(sorted(hashes)),
                 )
-            elif isinstance(source, _SourceBinding) and source.vllm_group_count == 1:
-                # The hint protocol resolves one key per hash and refuses ambiguous
-                # hashes. Only a verified single-group vLLM layout can be complete.
-                # vLLM appends the group index to the hash as four big-endian bytes.
-                complete = tuple(
-                    h
-                    for h in hashes
-                    if len(key := confirmed[h][0]) >= 12
-                    and key[-4:] == bytes(4)
-                    and int.from_bytes(key[-12:-4], "big") == h
-                )
-                if not complete:
-                    continue
-                copy_rows.append(
-                    _ConfirmedBatch(
-                        source_id=source.source_id,
-                        source_incarnation=source.source_incarnation,
-                        endpoint=source.endpoint,
-                        incarnation=source.incarnation,
-                        rank=source.rank,
-                        vllm_group_count=source.vllm_group_count,
-                        complete_native_ids=complete,
-                    )
-                )
-        if guard_endpoint is not None:
-            return _ConfirmedSnapshot(
-                self.guard_incarnation,
-                guard_endpoint,
-                sequence,
-                self.compatibility_digest,
-                tuple(copy_rows),
-            )
-        return ResidencySnapshot(self.guard_incarnation, sequence, tuple(rows))
+                for source, hashes in by_source.items()
+            ),
+        )
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._confirmed.clear()
             self._hash_by_key.clear()
-            self._batches.clear()

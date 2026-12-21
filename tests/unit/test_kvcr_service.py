@@ -1526,6 +1526,19 @@ def test_pool_size_list_preserves_order_and_floors_each_item_to_pages() -> None:
     assert parsed.pool_sizes_bytes == expected
 
 
+def test_capacity_cli_requires_confirmed_copy_feed() -> None:
+    args = (
+        "--socket-path s --pool-dir d --guard-count 1 --pool-sizes-gb 1 "
+        "--control-port 7000 --control-advertise-host guard "
+        "--residency-config sources.json"
+    ).split()
+    with pytest.raises(SystemExit) as error:
+        _parse_args(args)
+    assert error.value.code == 2
+    parsed = _parse_args(args + ["--residency-copy-feed-path", "feed.json"])
+    assert parsed.residency_copy_feed_path == Path("feed.json")
+
+
 def test_service_log_level_accepts_cli_and_environment(monkeypatch) -> None:
     monkeypatch.setenv("KVCR_LOG_LEVEL", "warning")
     assert _parse_args(_service_args("1")).log_level == "WARNING"

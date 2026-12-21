@@ -514,9 +514,7 @@ def test_g3_builtin_policy_eviction_order(
         local,
         slot_count=2,
         policy=policy,
-        inventory_sink=lambda event: events.append(
-            InventoryEvent(event.keys, event.tier, event.removed)
-        ),
+        inventory_sink=events.append,
         framework_regions=[_buffer_region(primary, page_size)],
     )
     now = 0.0

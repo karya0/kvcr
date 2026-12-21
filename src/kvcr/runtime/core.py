@@ -12,7 +12,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping
 from itertools import islice
 from math import ceil, gcd
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import msgspec
 
@@ -229,9 +229,6 @@ class _KVCRCore:
         self.framework_control = bindings.framework_control
         self._key_adapter = bindings.key_adapter
         self._inventory_sink_callback = bindings.inventory_sink
-        # Set by a Guard: called with (receipt, completed hashes) when a
-        # kv.prefetch/kv.move with this node as destination settles.
-        self._hint_ack_sink: Callable[[Any, tuple[int, ...]], None] | None = None
         self._guard_residency: "GuardResidency | None" = None
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
@@ -1142,16 +1139,7 @@ class _KVCRCore:
             if self._key_history_enabled:
                 self._log_key_history("inventory_no_callback", keys, tier, kind)
             return False
-        hashes = tuple(
-            record.block_hash if (record := self._block_record_map.get(key)) else None
-            for key in keys
-        )
-        event = InventoryEvent(
-            tuple(keys),
-            tier,
-            removed,
-            hashes if any(h is not None for h in hashes) else None,
-        )
+        event = InventoryEvent(tuple(keys), tier, removed)
         try:
             callback(event)
         except Exception:
