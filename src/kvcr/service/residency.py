@@ -11,24 +11,25 @@ from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock, Thread
+from typing import Annotated
 
 import msgspec
 
 from ..types import BlockKey
 
 logger = logging.getLogger(__name__)
+_MAX_HASHES = 16_384
+_Nonempty = Annotated[str, msgspec.Meta(min_length=1)]
 
 
 class ResidencySource(msgspec.Struct, frozen=True):
     """Source identity and publisher incarnation from the router integration."""
 
-    source_id: str
-    source_incarnation: str
+    source_id: _Nonempty
+    source_incarnation: _Nonempty
 
 
-class ResidencyBatch(msgspec.Struct, frozen=True):
-    source_id: str
-    source_incarnation: str
+class ResidencyBatch(ResidencySource):
     hashes: tuple[int, ...]
 
 
@@ -38,16 +39,14 @@ class ResidencySnapshot(msgspec.Struct, frozen=True):
     sources: tuple[ResidencyBatch, ...]
 
 
-class _SourceBinding(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    endpoint: str
-    incarnation: str
-    source_id: str
-    source_incarnation: str
+class _SourceBinding(ResidencySource, forbid_unknown_fields=True):
+    endpoint: _Nonempty
+    incarnation: _Nonempty
 
 
 class _ResidencyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    compatibility_digest: str
-    sources: tuple[_SourceBinding, ...]
+    compatibility_digest: _Nonempty
+    sources: Annotated[tuple[_SourceBinding, ...], msgspec.Meta(min_length=1)]
 
 
 def _load_residency(path: Path) -> "GuardResidency":
@@ -58,8 +57,6 @@ def _load_residency(path: Path) -> "GuardResidency":
         )
         for row in config.sources
     }
-    if not config.compatibility_digest or not bindings:
-        raise ValueError("Guard residency requires a compatibility digest and sources")
     if len(bindings) != len(config.sources):
         raise ValueError("Guard residency source bindings must be unique")
     return GuardResidency(
@@ -68,14 +65,13 @@ def _load_residency(path: Path) -> "GuardResidency":
 
 
 def _write_residency_snapshot(snapshot: ResidencySnapshot, path: Path) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        temporary = Path(f.name)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         try:
-            f.write(msgspec.json.encode(snapshot))
-            f.close()
-            os.replace(temporary, path)
+            file.write(msgspec.json.encode(snapshot))
+            file.flush()
+            os.replace(file.name, path)
         finally:
-            temporary.unlink(missing_ok=True)
+            Path(file.name).unlink(missing_ok=True)
 
 
 @contextmanager
@@ -118,25 +114,11 @@ class GuardResidency:
         guard_incarnation: str,
         sources: Mapping[tuple[str, str], ResidencySource],
         *,
-        max_hashes: int = 16_384,
-        compatibility_digest: str | None = None,
+        compatibility_digest: str,
     ) -> None:
-        if not guard_incarnation or max_hashes < 1:
-            raise ValueError("Guard residency needs an incarnation and positive limit")
-        if any(
-            not (
-                endpoint
-                and incarnation
-                and source.source_id
-                and source.source_incarnation
-            )
-            for (endpoint, incarnation), source in sources.items()
-        ):
-            raise ValueError("Guard residency source bindings need complete identities")
         self.guard_incarnation = guard_incarnation
         self.compatibility_digest = compatibility_digest
         self._sources = dict(sources)
-        self._max_hashes = max_hashes
         self._batch_entries = 0
         self._lock = Lock()
         self._closed = False
@@ -147,8 +129,12 @@ class GuardResidency:
             tuple[ResidencySource, tuple[tuple[int, int], ...]], None
         ] = OrderedDict()
 
-    def source(self, endpoint: str, incarnation: str) -> ResidencySource | None:
-        return self._sources.get((endpoint, incarnation))
+    def source(
+        self, endpoint: str | None, incarnation: str | None
+    ) -> ResidencySource | None:
+        if endpoint and incarnation:
+            return self._sources.get((endpoint, incarnation))
+        return None
 
     def _drop(self, native_hash: int) -> None:
         if (old := self._confirmed.pop(native_hash, None)) is not None:
@@ -168,7 +154,7 @@ class GuardResidency:
     def confirm(
         self, source: ResidencySource, blocks: tuple[tuple[int, BlockKey], ...]
     ) -> None:
-        if not blocks or len(blocks) > self._max_hashes:
+        if not blocks or len(blocks) > _MAX_HASHES:
             return
         with self._lock:
             if self._closed:
@@ -193,7 +179,7 @@ class GuardResidency:
                 self._batches[batch] = None
                 self._batch_entries += len(members)
             self._batches.move_to_end(batch)
-            while self._batch_entries > self._max_hashes:
+            while self._batch_entries > _MAX_HASHES:
                 (_, evicted), _ = self._batches.popitem(last=False)
                 self._batch_entries -= len(evicted)
 
@@ -204,15 +190,14 @@ class GuardResidency:
                 raise RuntimeError("Guard residency is closed")
             self._sequence += 1
             sequence = self._sequence
-            confirmed = {
-                native_hash: generation
-                for native_hash, (_, generation, _) in self._confirmed.items()
-            }
+            confirmed = self._confirmed.copy()
             batches = tuple(self._batches)
         rows = []
         for source, members in batches:
             hashes = tuple(
-                h for h, generation in members if confirmed.get(h) == generation
+                h
+                for h, generation in members
+                if h in confirmed and confirmed[h][1] == generation
             )
             if hashes:
                 rows.append(

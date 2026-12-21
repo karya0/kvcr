@@ -78,22 +78,13 @@ class _FetchHintHandler(_HintHandler):
             evict_on_finish=hint.ACTION_TYPE == "kv.evict_on_fetch",
             source_incarnation=hint.source_incarnation,
         )
-        if request_id is not None and not admitted:
-            self._dispatcher.report(
-                reject_hint(
-                    hint.action_id,
-                    hint.ACTION_TYPE,
-                    Reason.HINT_CONFLICT.value,
-                    message_id,
-                    request_id,
-                )
-            )
-            return
+        rejected = request_id is not None and not admitted
         self._dispatcher.report(
             HintResult(
                 action_id=hint.action_id,
                 action_type=hint.ACTION_TYPE,
-                status=HintStatus.ACCEPTED,
+                status=HintStatus.REJECTED if rejected else HintStatus.ACCEPTED,
+                reason=Reason.HINT_CONFLICT.value if rejected else None,
                 request_id=request_id,
                 message_id=message_id,
             )
@@ -297,9 +288,9 @@ class _IndependentHintHandler(_HintHandler):
         groups = request.groups
         key_count = sum(len(group.keys) for group in groups)
         residency = core._guard_residency
-        binding = None
-        if residency is not None and source and request.sender_incarnation:
-            binding = residency.source(source, request.sender_incarnation)
+        binding = (
+            residency.source(source, request.sender_incarnation) if residency else None
+        )
         if core._local_dram is None:
             reason = "destination_has_no_managed_dram"
         elif not source or not request.sender_incarnation:
@@ -341,9 +332,7 @@ class _IndependentHintHandler(_HintHandler):
             len(groups),
             set() if request.move else None,
             residency_source=binding,
-            source_incarnation=request.sender_incarnation
-            if binding is not None
-            else None,
+            source_incarnation=request.sender_incarnation if binding else None,
         )
         # Move protection starts with each layout group's fetch. An inventory
         # callback that calls submit_hint() can still invalidate a key in a later group.

@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any, NamedTuple
@@ -75,8 +75,6 @@ _SINK_QUEUE_MAX = 4096
 _SINK_LOG_INTERVAL_SECONDS = 10.0
 # Checked (endpoint, incarnation) peers a capacity-only Guard remembers.
 _GATE_PEERS_MAX = 1024
-# At most one gate drop warning per reason in this many seconds.
-_GATE_LOG_INTERVAL_SECONDS = 10.0
 
 
 class _HintAck(NamedTuple):
@@ -100,25 +98,17 @@ class _JsonlInventorySink:
     def __init__(self, path: str, guard_index: int) -> None:
         self._path = path
         self._guard_index = guard_index
-        self._queue: queue.Queue[InventoryEvent | _HintAck] = queue.Queue(
-            _SINK_QUEUE_MAX
-        )
-        self._stop = threading.Event()
+        self._queue: deque[InventoryEvent | _HintAck] = deque()
+        self._changed = threading.Condition()
+        self._closed = self._in_flight = False
         self._last_log = float("-inf")
-        self.dropped = 0
-        self._reported_dropped = 0
-        self.lost_at_close = 0
-        # Accepted events not yet handled by the writer (queued or in flight).
-        self._pending = 0
-        self._pending_lock = threading.Lock()
-        self.failed = 0
+        self.dropped = self.failed = self.lost_at_close = 0
         self._thread = threading.Thread(
             target=self._run, name=f"kvcr-inventory-sink-{guard_index}", daemon=True
         )
         self._thread.start()
 
     def ack(self, receipt: Any, block_hashes: tuple[int, ...]) -> None:
-        """Queue one hint-completed ack line, non-blocking like inventory events."""
         self(
             _HintAck(
                 receipt.action_type, receipt.action_id, receipt.message_id, block_hashes
@@ -126,47 +116,34 @@ class _JsonlInventorySink:
         )
 
     def __call__(self, event: InventoryEvent | _HintAck) -> None:
-        # Owner thread, under the core lock: no logging, no blocking.
-        # put and count under one lock so the writer's decrement cannot
-        # precede the increment; the writer holds it only to decrement.
-        with self._pending_lock:
-            try:
-                self._queue.put_nowait(event)
-            except queue.Full:
+        # The core may hold its cache lock here. Never log or write here.
+        with self._changed:
+            if self._closed or len(self._queue) >= _SINK_QUEUE_MAX:
                 self.dropped += 1
             else:
-                self._pending += 1
+                self._queue.append(event)
+                self._changed.notify()
 
     def close(self) -> None:
-        """Stop the writer after it drains what is queued; never waits on a
-        wedged writer for more than a second (it is a daemon thread).
-        """
-        self._stop.set()
-        self._thread.join(timeout=1.0)
-        with self._pending_lock:
-            lost = self._pending
-        if lost:
-            self.lost_at_close = lost
+        with self._changed:
+            self._closed = True
+            self._changed.notify()
+        self._thread.join(timeout=1)
+        with self._changed:
+            self.lost_at_close = len(self._queue) + self._in_flight
+        if self.lost_at_close:
             logger.warning(
                 "KVCR Guard inventory sink closed with %d events unwritten",
                 self.lost_at_close,
             )
 
-    def _log(self, message: str, *args: object) -> bool:
-        # Writer thread only: _last_log needs no lock.
+    def _warn(self, message: str, *args: object) -> bool:
         now = time.monotonic()
         if now - self._last_log < _SINK_LOG_INTERVAL_SECONDS:
             return False
         self._last_log = now
         logger.warning(message, *args)
         return True
-
-    def _report_drops(self) -> None:
-        dropped = self.dropped
-        if dropped > self._reported_dropped and self._log(
-            "KVCR Guard inventory sink queue full; dropped %d events", dropped
-        ):
-            self._reported_dropped = dropped
 
     @staticmethod
     def _open_fd(path: str, flags: int) -> int:
@@ -184,17 +161,26 @@ class _JsonlInventorySink:
         try:
             file = open(self._path, "a", encoding="utf-8", opener=self._open_fd)
         except OSError as error:
-            self._log("KVCR Guard inventory sink cannot open %s: %s", self._path, error)
+            self._warn(
+                "KVCR Guard inventory sink cannot open %s: %s", self._path, error
+            )
             file = None
+        reported = 0
         try:
             while True:
-                try:
-                    event = self._queue.get(timeout=0.1)
-                except queue.Empty:
-                    event = None
-                self._report_drops()
+                with self._changed:
+                    self._changed.wait_for(
+                        lambda: self._closed or self._queue, timeout=0.1
+                    )
+                    event = self._queue.popleft() if self._queue else None
+                    self._in_flight = event is not None
+                    closed, dropped = self._closed, self.dropped
+                if dropped > reported and self._warn(
+                    "KVCR Guard inventory sink queue full; dropped %d events", dropped
+                ):
+                    reported = dropped
                 if event is None:
-                    if self._stop.is_set():
+                    if closed:
                         return
                     continue
                 try:
@@ -205,10 +191,10 @@ class _JsonlInventorySink:
                         file.flush()
                 except Exception as error:  # noqa: BLE001 - keep draining
                     self.failed += 1
-                    self._log("KVCR Guard inventory sink write failed: %s", error)
+                    self._warn("KVCR Guard inventory sink write failed: %s", error)
                 finally:
-                    with self._pending_lock:
-                        self._pending -= 1
+                    with self._changed:
+                        self._in_flight = False
         finally:
             if file is not None:
                 file.close()
@@ -219,10 +205,7 @@ class _JsonlInventorySink:
                 {
                     "guard_index": self._guard_index,
                     "kind": "hint_completed",
-                    "action_type": event.action_type,
-                    "action_id": event.action_id,
-                    "message_id": event.message_id,
-                    "block_hashes": list(event.block_hashes),
+                    **event._asdict(),
                 }
             )
         hashes = event.block_hashes
@@ -361,22 +344,14 @@ class _FirstWriterGate:
         self, channel: ZmqPeerControlChannel, residency: GuardResidency | None = None
     ) -> None:
         self._channel = channel
+        self.endpoint = channel.endpoint
         self._residency = residency
         self._initialized = False
         self._held: list[tuple[bytes, float]] = []
         self._peers: OrderedDict[tuple[str | None, str | None], bool] = OrderedDict()
         self.pool_layouts: PoolBlockLayouts | None = None
         self.compatibility_digest: str | None = None
-        # Dropped messages by reason; one reader at a time, so no lock.
-        self.dropped: dict[str, int] = {}
-        self._last_log: dict[str, float] = {}
-
-    @property
-    def endpoint(self) -> str | None:
-        return self._channel.endpoint
-
-    def control_bind_address(self) -> tuple[str, int]:
-        return self._channel.control_bind_address()
+        self._last_drop: dict[str, float] = {}
 
     def initialize(self) -> None:
         # Bound at Guard start; the core's own initialize must not rebind.
@@ -402,116 +377,61 @@ class _FirstWriterGate:
         self._held.extend(m for m in self._channel.recv() if self._admit(m[0], fits))
         return self.pool_layouts is not None
 
-    @staticmethod
-    def _request(message: bytes) -> _KeysToFetch | None:
-        if b"keys_to_fetch" not in message:
-            return None
-        try:
-            payload = _CONTROL_DECODER.decode(message)
-        except (TypeError, msgspec.DecodeError):
-            return None
-        return payload if isinstance(payload, _KeysToFetch) else None
-
     def _admit(
         self, message: bytes, fits: Callable[[PoolBlockLayouts], bool] | None = None
     ) -> bool:
-        first = fits is not None and self.pool_layouts is None
-        request = self._request(message)
-        if request is None:
-            if first:
-                self._drop("before_first_writer", None)
-            return not first
-        peer = (request.sender_control_endpoint, request.sender_incarnation)
+        first = self.pool_layouts is None
+        request = None
+        if b"keys_to_fetch" in message:
+            with suppress(TypeError, msgspec.DecodeError):
+                request = _CONTROL_DECODER.decode(message)
+        if not isinstance(request, _KeysToFetch):
+            return not first or self._refuse("before_first_writer", None)
+
+        endpoint, incarnation = peer = (
+            request.sender_control_endpoint,
+            request.sender_incarnation,
+        )
         layouts, digest = request.pool_layouts, request.compatibility_digest
-        if first:
-            if not layouts:
-                self._drop("no_layout", peer)
-                return False
-            if not all(peer):
-                self._drop("invalid_sender", peer)
-                return False
+        if first and not (endpoint and incarnation):
+            return self._refuse("invalid_sender", peer)
+
         residency = self._residency
-        required_digest = None
         if residency is not None:
-            endpoint, incarnation = peer
-            if (
-                not endpoint
-                or not incarnation
-                or residency.source(endpoint, incarnation) is None
-            ):
-                self._drop("unbound_residency_source", peer)
-                return False
-            required_digest = residency.compatibility_digest
-            if required_digest is not None and digest != required_digest:
-                self._drop("incompatible_digest", peer)
-                return False
+            if residency.source(endpoint, incarnation) is None:
+                return self._refuse("unbound_residency_source", peer)
+            if digest != residency.compatibility_digest:
+                return self._refuse("incompatible_digest", peer)
+            if not first:
+                if layouts != self.pool_layouts:
+                    return self._refuse("incompatible_layout", peer)
+                return True
+
         if first:
-            assert fits is not None and layouts is not None
-            if not fits(layouts):
-                self._drop("unusable_layout", peer, f"layouts={layouts}")
-                return False
+            if not layouts or fits is None or not fits(layouts):
+                return self._refuse("unusable_layout", peer)
             self.pool_layouts, self.compatibility_digest = layouts, digest
-        else:
-            if required_digest is not None and layouts != self.pool_layouts:
-                self._drop("incompatible_layout", peer)
-                return False
-            known = self._peers.get(peer)
-            if known is not None:
-                if not known:
-                    self._drop("refused_peer", peer)
-                return known
-            if layouts is None:
-                self._drop("no_layout", peer)
-                return False
-        if layouts != self.pool_layouts:
-            self._drop(
-                "incompatible_layout",
-                peer,
-                f"layouts={layouts} expected={self.pool_layouts}",
-            )
-            compatible = False
-        elif (
-            digest is not None
-            and self.compatibility_digest is not None
-            and digest != self.compatibility_digest
-        ):
-            self._drop(
-                "incompatible_digest",
-                peer,
-                f"digest={digest!r} expected={self.compatibility_digest!r}",
-            )
-            compatible = False
-        else:
-            if digest is None or self.compatibility_digest is None:
-                logger.info(
-                    "KVCR capacity Guard checked peer %s by layout only (no digest)",
-                    peer,
-                )
-            compatible = True
+        elif peer in self._peers:
+            return self._peers[peer] or self._refuse("refused_peer", peer)
+        elif layouts is None:
+            return self._refuse("no_layout", peer)
+
+        compatible = layouts == self.pool_layouts
+        if not compatible:
+            self._refuse("incompatible_layout", peer)
+        elif digest is not None and self.compatibility_digest not in (None, digest):
+            compatible = self._refuse("incompatible_digest", peer)
         self._peers[peer] = compatible
         if len(self._peers) > _GATE_PEERS_MAX:
             self._peers.popitem(last=False)
         return compatible
 
-    def _drop(
-        self, reason: str, peer: tuple[str | None, str | None] | None, detail: str = ""
-    ) -> None:
-        """Count a dropped message and warn at most once per reason per interval."""
-        count = self.dropped.get(reason, 0) + 1
-        self.dropped[reason] = count
+    def _refuse(self, reason: str, peer: tuple[str | None, str | None] | None) -> bool:
         now = time.monotonic()
-        last = self._last_log.get(reason, float("-inf"))
-        if now - last < _GATE_LOG_INTERVAL_SECONDS:
-            return
-        self._last_log[reason] = now
-        logger.warning(
-            "KVCR capacity Guard dropped a message: reason=%s peer=%s %s"
-            "(%d dropped for this reason so far)",
-            reason,
-            peer,
-            f"{detail} " if detail else "",
-            count,
-        )
+        if now - self._last_drop.get(reason, float("-inf")) >= 10:
+            self._last_drop[reason] = now
+            logger.warning("KVCR capacity Guard dropped %s from %s", reason, peer)
+        return False
 
 
 class _RecoveryState:
@@ -722,8 +642,6 @@ class _Guard:
         control: tuple[str, int, str | None] | None = None,
         residency: GuardResidency | None = None,
     ) -> None:
-        if residency is not None and control is None:
-            raise ValueError("Guard residency requires a capacity-only Guard")
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
         ):
@@ -736,8 +654,6 @@ class _Guard:
         self._refusing = refusing
         self._pool_lease = _PoolLease(guard_index)
         self._dead_incarnations: set[str] = set()
-        # Owned by the current primary.
-        self._control: ZmqPeerControlChannel | None = None
         self._configured: _TierConfig | None = None
         self._recovery = _RecoveryState(
             spec, compatibility_digest or "", pool_sizes_bytes
@@ -751,6 +667,7 @@ class _Guard:
                 # As with a claim: peers answer the routes its requests carry.
                 channel.endpoint = None
             self._gate = _FirstWriterGate(channel, residency)
+        self._control: ZmqPeerControlChannel | _FirstWriterGate | None = self._gate
         self._core = None
         # Released cores still registering; _poll closes each once registered.
         self._orphans: list[_KVCRCore] = []
@@ -776,10 +693,12 @@ class _Guard:
         self._last_heartbeat: float | None = None
         self._heartbeat_timeout = heartbeat_timeout_seconds
         self._startup_timeout = startup_timeout_seconds
-        self._inventory_sink: _JsonlInventorySink | None = None
         self._residency = residency
-        if inventory_sink_path is not None:
-            self._inventory_sink = _JsonlInventorySink(inventory_sink_path, guard_index)
+        self._inventory_sink = (
+            _JsonlInventorySink(inventory_sink_path, guard_index)
+            if inventory_sink_path is not None
+            else None
+        )
         # Identity of the lease whose fencing failure has been logged: the actor
         # retries every millisecond, and one warning per lease is enough.
         self._fence_failed: object | None = None
@@ -812,24 +731,17 @@ class _Guard:
         if self._gate is not None:
             # Bound now so a taken port fails startup, not the first writer.
             self._gate.initialize()
-            self._control = self._gate
         self._thread.start()
 
     def claim(
-        self,
-        liveness: PidfdLiveness,
-        tier_config: _TierConfig,
-        bind: tuple[str, int],
-        advertise_host: str | None = None,
+        self, liveness: PidfdLiveness, tier_config: _TierConfig, bind: tuple[str, int]
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give this pool group to a primary, with its Guard's endpoint.
         Reserved on the requesting thread: a mid-transition pool answers busy
         immediately instead of queueing the claimant.
         """
         self._reserve_claim()
-        return self._submit(
-            _Command("claim", (liveness, tier_config, bind, advertise_host))
-        )
+        return self._submit(_Command("claim", (liveness, tier_config, bind)))
 
     def release(self, lease: "_Lease") -> None:
         """End a lease. The pool keeps its Guard, and the Guard its records."""
@@ -923,10 +835,7 @@ class _Guard:
             if self._closing:
                 raise KVCRServiceError("KVCR pool registry is closed")
             if self._gate is not None:
-                raise KVCRServiceError(
-                    f"KVCR Guard {self._guard_index} serves capacity only; "
-                    "claims are refused"
-                )
+                raise KVCRServiceError("Capacity-only KVCR Guard refuses claims")
             if self._failure is not None:
                 raise self._failure
             if self._reserved is not None:
@@ -1139,11 +1048,7 @@ class _Guard:
         return True
 
     def _claim(
-        self,
-        liveness: PidfdLiveness,
-        tier_config: _TierConfig,
-        bind: tuple[str, int],
-        advertise_host: str | None = None,
+        self, liveness: PidfdLiveness, tier_config: _TierConfig, bind: tuple[str, int]
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give the pool to a primary, and take up the endpoint it named.
         All fallible work runs before the lease exists, and commit and refusal
@@ -1156,9 +1061,7 @@ class _Guard:
             # from_shared_listener detaches its argument; give it a duplicate.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
-                control = ZmqPeerControlChannel.from_shared_listener(
-                    duplicate, advertise_host
-                )
+                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
             except BaseException:
                 duplicate.close()
                 raise
@@ -1342,14 +1245,13 @@ class _Guard:
                     self._orphans.remove(orphan)
             if self._serving:
                 self._core.poll_completed()
-            elif self._gate is not None:
-                if self._gate.take_first_writer(self._layout_fits):
-                    self._serve_capacity()
-            else:
+            elif self._gate is None:
                 if self._core is not None:
                     # Preparation runs in the background; report its failure here.
                     self._core._progress.raise_if_failed()
                 return self._recovery.poll()
+            elif self._gate.take_first_writer(self._layout_fits):
+                self._serve_capacity()
         except RecoveryMirrorError as error:
             self._recovery.invalidate_journal()
             self._record_background_failure(error)
@@ -1371,18 +1273,15 @@ class _Guard:
         )
 
     def _serve_capacity(self) -> None:
-        """Set the pool up under the first writer's layout and serve at once.
-
-        Reuses the claim path's configure/prepare/serve steps; nothing is
-        recovered, and the held first message is the core's first read.
-        """
-        started = time.monotonic()
+        """Serve the first writer with a fresh core and no recovered records."""
         gate = self._gate
         self._recovery._compatibility_digest = gate.compatibility_digest or ""
         self._recovery.configure(gate.pool_layouts)
         self._configured = _TierConfig(gate.pool_layouts, None)
         self._prepare_core()
-        self._serve({}, started, time.monotonic(), event="guard_serving_capacity")
+        self._recovery.release_snapshot_region()
+        self._core.start()
+        self._serving = True
         with self._phase_lock:
             self._phase = _Phase.STANDBY
         logger.info(
@@ -1424,11 +1323,7 @@ class _Guard:
         self._serve(records, started, time.monotonic())
 
     def _serve(
-        self,
-        records: dict[BlockKey, _BlockRecord],
-        started: float,
-        drained: float,
-        event: str = "guard_promoted",
+        self, records: dict[BlockKey, _BlockRecord], started: float, drained: float
     ) -> None:
         """Answer on this pool group's endpoint, with whatever came back from it.
 
@@ -1461,10 +1356,9 @@ class _Guard:
             "unbound" if endpoint is None else f"{endpoint[0]}:{endpoint[1]}"
         )
         logger.info(
-            "KVCR_EVENT %s guard=%d pool=%s recovered_blocks=%d "
+            "KVCR_EVENT guard_promoted guard=%d pool=%s recovered_blocks=%d "
             "agent=%s control=%s recovery_ms=%.3f setup_ms=%.3f "
             "start_ms=%.3f promotion_ms=%.3f",
-            event,
             self._guard_index,
             self._spec.pool_id,
             recovered_blocks,
@@ -1509,7 +1403,7 @@ class _Guard:
                 ),
             ),
         )
-        if self._inventory_sink is not None:
+        if self._inventory_sink:
             core._hint_ack_sink = self._inventory_sink.ack
         core._guard_residency = self._residency
         if self._residency is not None:
@@ -1556,22 +1450,16 @@ class _Guard:
         if failure is not None:
             raise failure
         # Every close runs regardless; the first failure is the raised one.
-        for give_back in (
-            self._close_control,
-            self._recovery.close,
-            self._pool_lease.close,
-            self._close_inventory_sink,
-        ):
+        closers = [self._close_control, self._recovery.close, self._pool_lease.close]
+        if self._inventory_sink is not None:
+            closers.append(self._inventory_sink.close)
+        for give_back in closers:
             try:
                 give_back()
             except BaseException as error:  # noqa: BLE001 - raised below
                 failure = failure or error
         if failure is not None:
             raise failure
-
-    def _close_inventory_sink(self) -> None:
-        if self._inventory_sink is not None:
-            self._inventory_sink.close()
 
     @staticmethod
     def _close_core(core: _KVCRCore) -> None:

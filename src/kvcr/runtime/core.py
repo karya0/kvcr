@@ -968,8 +968,6 @@ class _KVCRCore:
     def close(self) -> None:
         if self._closed:
             return
-        if self._guard_residency is not None:
-            self._guard_residency.close()
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1136,21 +1134,21 @@ class _KVCRCore:
                 if ambiguous:
                     residency.withdraw_ambiguous(ambiguous)
         callback = self._inventory_sink_callback
-        hashes = None
-        if callback is not None:
-            records = self._block_record_map
-            hashes = tuple(
-                None if (record := records.get(key)) is None else record.block_hash
-                for key in keys
-            )
-            if all(block_hash is None for block_hash in hashes):
-                hashes = None
         kind = "removed" if removed else "stored"
         if callback is None:
             if self._key_history_enabled:
                 self._log_key_history("inventory_no_callback", keys, tier, kind)
             return False
-        event = InventoryEvent(tuple(keys), tier, removed, hashes)
+        hashes = tuple(
+            record.block_hash if (record := self._block_record_map.get(key)) else None
+            for key in keys
+        )
+        event = InventoryEvent(
+            tuple(keys),
+            tier,
+            removed,
+            hashes if any(h is not None for h in hashes) else None,
+        )
         try:
             callback(event)
         except Exception:

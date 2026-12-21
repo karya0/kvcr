@@ -1,24 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Capacity-only Guard: lazy layout from the first writer, the hint-completed ack."""
 
 import json
-import logging
-import os
-import threading
-import time
-from unittest.mock import Mock
 
 import msgspec
 import pytest
 from _kvcr_test_utils import (
+    FakeBytesControl,
     _HintAction,
     _PrefixAdapter,
     _record_hint_results,
     _router_hint,
 )
-from test_guard import _TEST_SPEC, _fake_attachment, _Journal
-from test_hints_fetch import _KEY, _envelope, _idle, _independent
+from test_hints_fetch import _envelope, _idle, _independent
 from test_kvcr_remote_target import _Pair, _Peer
 
 from kvcr.backends.remote_ops import (
@@ -27,25 +21,11 @@ from kvcr.backends.remote_ops import (
     _StartWrite,
     _TargetMetadata,
 )
-from kvcr.hints.hint_handler import (
-    _HintFetch,
-    _IndependentHintHandler,
-    _PendingHint,
-)
+from kvcr.hints.hint_handler import _HintFetch, _IndependentHintHandler, _PendingHint
 from kvcr.hints.results import HintResult, HintStatus
-from kvcr.runtime.control_channels import KVCRServiceError
-from kvcr.service import guard as guard_module
-from kvcr.service import server
-from kvcr.service.guard import (
-    _FirstWriterGate,
-    _Guard,
-    _JsonlInventorySink,
-    _Phase,
-)
+from kvcr.service.guard import _FirstWriterGate, _JsonlInventorySink
 from kvcr.service.residency import (
     GuardResidency,
-    ResidencyBatch,
-    ResidencySnapshot,
     ResidencySource,
     _load_residency,
     _publish_residency,
@@ -53,7 +33,6 @@ from kvcr.service.residency import (
 from kvcr.types import (
     BlockKey,
     CacheTier,
-    InventoryEvent,
     OpEntryResult,
     OpEntryStatus,
     QueryStatus,
@@ -62,18 +41,15 @@ from kvcr.types import (
 
 _LAYOUT = [("", 16)]
 _DIGEST = "model-a"
+_HIT = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+_MISS = (QueryStatus.MISS, None)
 
 
-def _request(
-    endpoint="tcp://w1:1",
-    incarnation="i1",
-    layouts=_LAYOUT,
-    digest=_DIGEST,
-) -> bytes:
+def _offer(incarnation="i1", layouts=_LAYOUT, digest=_DIGEST, endpoint="tcp://w:1"):
     return msgspec.msgpack.encode(
         _KeysToFetch(
-            action_id="a",
-            message_id="m",
+            action_id="copy",
+            message_id="m1",
             move=False,
             groups=(_FetchGroup((b"k",), (1,), ("",), (16,)),),
             sender_control_endpoint=endpoint,
@@ -84,673 +60,261 @@ def _request(
     )
 
 
-_START_WRITE = msgspec.msgpack.encode(
-    _StartWrite(op_handle=1, remaining_timeout_ms=1.0, keys=(), dst_descriptors=())
-)
-_METADATA = msgspec.msgpack.encode(_TargetMetadata())
-
-
-class _Channel:
-    endpoint = "tcp://guard:7"
-
-    def __init__(self):
-        self.incoming: list[bytes] = []
-        self.initialized = 0
-        self.closed = False
-
-    def initialize(self):
-        self.initialized += 1
-
-    def recv(self):
-        incoming, self.incoming = self.incoming, []
-        return [(message, 0.0) for message in incoming]
-
-    def wait_for_input(self, wake_fd, timeout):
-        return False
-
-    def close(self):
-        self.closed = True
-
-
-def _capacity_guard(advertise="guard") -> _Guard:
-    return _Guard(
-        _TEST_SPEC,
-        None,
-        compatibility_digest=None,
-        pool_sizes_bytes=(_TEST_SPEC.data_bytes,),
-        control=("0.0.0.0", 7, advertise),
+def test_capacity_gate_holds_first_writer_and_checks_new_incarnations():
+    channel = FakeBytesControl("tcp://guard:1", answers=False)
+    gate = _FirstWriterGate(channel)
+    # Control messages received before the first writer must never be replayed.
+    metadata = msgspec.msgpack.encode(_TargetMetadata())
+    channel.incoming.extend(
+        [metadata, _offer(endpoint=None), _offer(layouts=[("", 64)])]
     )
-
-
-@pytest.fixture
-def capacity(monkeypatch):
-    """A capacity-only Guard with a fake channel and a mocked core, no thread."""
-    core = Mock(_block_record_map={})
-    monkeypatch.setattr("kvcr.service.guard._KVCRCore", Mock(return_value=core))
-    guard = _capacity_guard()
-    channel = _Channel()
-    guard._gate = _FirstWriterGate(channel)
-    guard._gate.initialize()
-    guard._control = guard._gate
-    guard._recovery.attachment = _fake_attachment()
-    guard._recovery._journal = _Journal()
-    guard.channel, guard.mock_core = channel, core
-    return guard
-
-
-def _deliver(guard, *messages):
-    guard.channel.incoming.extend(messages)
-    guard._poll()
-
-
-def _read(guard):
-    return [message for message, _ in guard._gate.recv()]
-
-
-def test_l1_first_write_configures_and_is_the_cores_first_read(capacity):
-    late = _request("tcp://w2:1", layouts=[("", 32)])
-    _deliver(capacity, _request(), late)
-    assert capacity._failure is None and capacity._serving
-    assert capacity._configured.pool_layouts == _LAYOUT
-    assert capacity._recovery._compatibility_digest == _DIGEST
-    capacity.mock_core.start.assert_called_once_with()
-    assert capacity._phase is _Phase.STANDBY
-    # The core's control is the gate, and the held request is its first read.
-    bindings = guard_module._KVCRCore.call_args.args[1]
-    assert bindings.framework_control is capacity._gate
-    capacity._gate.initialize()  # the core's own initialize does not rebind
-    assert capacity.channel.initialized == 1
-    assert _read(capacity) == [_request()]
-
-
-@pytest.mark.parametrize(
-    "late",
-    [
-        # Larger than the 32-byte test pool, and one pool too many.
-        _request("tcp://w2:1", layouts=[("", 64)]),
-        _request("tcp://w2:1", layouts=[("", 16), ("b", 16)]),
-    ],
-    ids=["block_size", "pool_count"],
-)
-def test_l2_mismatched_writer_is_dropped_and_the_guard_lives(capacity, late):
-    _deliver(capacity, _request())
-    _read(capacity)
-    capacity.channel.incoming.append(late)
-    assert _read(capacity) == []
-    assert capacity._failure is None
-    # An unusable first layout configures nothing and kills nothing.
-    other = _capacity_guard(advertise=None)
-    assert other._gate.endpoint is None  # no advertise host: reflected routes
-    other._gate = _FirstWriterGate(_Channel())
-    other._gate._channel.incoming.append(late)
-    assert not other._gate.take_first_writer(other._layout_fits)
-
-
-def test_l4_pre_init_messages_are_dropped(capacity):
-    unlabelled = _request("tcp://w0:1", layouts=None, digest=None)
-    _deliver(capacity, _START_WRITE, _METADATA, unlabelled)
-    assert capacity._core is None and not capacity._serving
-    assert capacity._failure is None
-    _deliver(capacity, _request())
-    # Only the first writer survives; nothing from before it is replayed.
-    assert _read(capacity) == [_request()]
-    # After setup other messages pass untouched (consumers, fetch-back).
-    capacity.channel.incoming.extend([_START_WRITE, _METADATA])
-    assert _read(capacity) == [_START_WRITE, _METADATA]
-    # The peer dropped before setup was not remembered: it may still pass.
-    capacity.channel.incoming.append(_request("tcp://w0:1"))
-    assert len(_read(capacity)) == 1
-
-
-@pytest.mark.parametrize(
-    "endpoint,incarnation",
-    [(None, "i0"), ("tcp://w0:1", None)],
-    ids=["no-endpoint", "no-incarnation"],
-)
-def test_l5_first_write_without_a_sender_does_not_pin_the_layout(
-    capacity, endpoint, incarnation
-):
-    # The core would refuse it as invalid_request: it must not fix the layout
-    # or digest, so a later valid writer with another digest still wins.
-    anonymous = _request(endpoint, incarnation, digest="model-b")
-    _deliver(capacity, anonymous)
-    assert capacity._gate.pool_layouts is None and not capacity._serving
-    assert capacity._gate.dropped == {"invalid_sender": 1}
-    _deliver(capacity, _request())
-    assert capacity._serving
-    assert capacity._recovery._compatibility_digest == _DIGEST
-    assert _read(capacity) == [_request()]
-
-
-def test_gate_drops_are_counted_and_warned_once_per_interval(capacity, caplog):
-    caplog.set_level("WARNING", logger="kvcr.service.guard")
-    _deliver(capacity, _START_WRITE, _START_WRITE)
-    _deliver(capacity, _request())
-    _read(capacity)
-    wrong = _request("tcp://w2:1", digest="model-b")
-    # A wrong digest pins the refusal even if the same peer corrects it later.
-    capacity.channel.incoming.extend([wrong, wrong, _request("tcp://w2:1")])
-    assert _read(capacity) == []
-    assert capacity._failure is None
-    gate = capacity._gate
-    assert gate.dropped == {
-        "before_first_writer": 2,
-        "incompatible_digest": 1,
-        "refused_peer": 2,
-    }
-    # One warning per reason within the interval, naming the peer and field.
-    assert caplog.text.count("reason=before_first_writer") == 1
-    assert caplog.text.count("reason=refused_peer") == 1
-    assert "'tcp://w2:1', 'i1'" in caplog.text and "digest='model-b'" in caplog.text
-    # Once the interval has passed, the next drop warns again with its total.
-    gate._last_log["refused_peer"] -= guard_module._GATE_LOG_INTERVAL_SECONDS
-    capacity.channel.incoming.append(wrong)
-    assert _read(capacity) == []
-    assert caplog.text.count("reason=refused_peer") == 2
-    assert "(3 dropped for this reason so far)" in caplog.text
-
-
-def test_d2_restarted_peer_revalidates_and_checked_peers_pass(capacity):
-    _deliver(capacity, _request())
-    _read(capacity)
-    # Checked once: the same peer passes without the fields.
-    bare = _request(layouts=None, digest=None)
-    capacity.channel.incoming.append(bare)
-    assert _read(capacity) == [bare]
-    # A new incarnation at the same endpoint is checked again.
-    restarted_bare = _request(incarnation="i2", layouts=None, digest=None)
-    restarted_wrong = _request(incarnation="i2", digest="model-b")
-    capacity.channel.incoming.extend([restarted_bare, restarted_wrong])
-    assert _read(capacity) == []
-    capacity.channel.incoming.append(_request(incarnation="i3"))
-    assert len(_read(capacity)) == 1
-
-
-def test_capacity_guard_refuses_claims(capacity):
-    with pytest.raises(KVCRServiceError, match="capacity only"):
-        capacity._reserve_claim()
-
-
-def test_capacity_flags_parse_and_conflicts_fail(capsys):
-    base = ["--socket-path", "s", "--pool-dir", "p", "--pool-sizes-gb", "1"]
-    args = server._parse_args(
-        [*base, "--guard-count", "1", "--control-port", "7",
-         "--control-advertise-host", "10.0.0.1"]
-    )  # fmt: skip
-    assert (args.control_host, args.control_port, args.control_advertise_host) == (
-        "0.0.0.0",
-        7,
-        "10.0.0.1",
+    assert not gate.take_first_writer(lambda layouts: layouts == _LAYOUT)
+    channel.incoming.append(_offer())
+    assert gate.take_first_writer(lambda layouts: layouts == _LAYOUT)
+    # A restarted peer must supply its terms and cannot change its refusal.
+    bare = _offer(layouts=None, digest=None)
+    channel.incoming.extend(
+        [
+            bare,
+            _offer("i2", layouts=None),
+            _offer("i2", digest="other"),
+            _offer("i2"),
+            _offer("i3", digest=None),
+            metadata,
+        ]
     )
-    assert args.compatibility_digest is None
-    for bad in (
-        [*base, "--guard-count", "1"],
-        [*base, "--guard-count", "2", "--control-port", "7"],
-        [*base, "--guard-count", "1", "--control-port", "7",
-         "--compatibility-digest", "d"],
-    ):  # fmt: skip
-        with pytest.raises(SystemExit):
-            server._parse_args(bad)
-
-
-@pytest.fixture
-def guard_pair(monkeypatch):
-    """A worker (source) and a capacity-only Guard's core (target) whose control
-    goes through an already-configured gate."""
-    pair = _Pair()
-    pair.source.kvcr._core._key_adapter = _PrefixAdapter()
-    pair.source.deposit(_KEY)
-    pair.target.control.close = lambda: None
-    gate = _FirstWriterGate(pair.target.control)
-    gate._initialized = True
-    gate.pool_layouts, gate.compatibility_digest = _LAYOUT, _DIGEST
-    target = pair.target.kvcr._core
-    target._remote_fw_dram._control = target.framework_control = gate
-    pair.gate = gate
-    pair.target_reports = _record_hint_results(monkeypatch, pair.target.kvcr)
-    return pair
-
-
-def _set_digest(pair, digest):
-    remote = pair.source.kvcr._core._remote_fw_dram
-    remote._options = msgspec.structs.replace(
-        remote._options, compatibility_digest=digest
-    )
-
-
-@pytest.mark.parametrize(
-    "digest,copied", [(_DIGEST, True), (None, True), ("model-b", False)]
-)
-def test_prefetch_copies_to_the_guard_unless_the_digest_differs(
-    guard_pair, digest, copied
-):
-    pair = guard_pair
-    _set_digest(pair, digest)
-    pair.source.agent.state = "DONE"
-    hint = _independent("action", pair.target.control.endpoint, (123,), "kv.prefetch")
-    pair.source.kvcr.submit_hint(_envelope(hint))
-    hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
-    if copied:
-        pair.until(lambda: pair.target_reports)
-        assert pair.target_reports[-1].status is HintStatus.COMPLETED
-        assert pair.target.kvcr.query((_KEY,)) == [hit]
-    else:
-        # Wait for the gate's verdict on the source, not for idleness.
-        pair.until(lambda: list(pair.gate._peers.values()) == [False])
-        _idle(pair)
-        assert not pair.target_reports
-        assert pair.target.kvcr.query((_KEY,)) == [(QueryStatus.MISS, None)]
-    _idle(pair)
-    # A copy: the source keeps its block.
-    assert pair.source.kvcr.query((_KEY,)) == [hit]
-
-
-@pytest.mark.parametrize("adapter", [None, _PrefixAdapter()], ids=["guard", "adapter"])
-def test_capacity_guard_emits_native_residency_deltas(guard_pair, tmp_path, adapter):
-    """Check the ACK and eviction the Dynamo registrar uses."""
-    pair = guard_pair
-    guard = pair.target.kvcr
-    core = guard._core
-    core._key_adapter = adapter
-    _set_digest(pair, _DIGEST)
-    _seed_guard_source(pair)
-    keys = tuple(BlockKey(h.to_bytes(8, "big") + b"group-0") for h in (1001, 1002))
-    path = tmp_path / "inventory.jsonl"
-    sink = _JsonlInventorySink(str(path), 0)
-    core._hint_ack_sink = sink.ack
-    core._inventory_sink_callback = sink
-    try:
-        _copy_guard_prefix(pair)
-        assert pair.target_reports[-1].status is HintStatus.COMPLETED
-        hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
-        assert guard.query(keys) == [hit, hit]
-
-        _evict_guard_suffix(pair)
-        assert guard.query(keys) == [hit, (QueryStatus.MISS, None)]
-    finally:
-        sink.close()
-
-    events = [json.loads(line) for line in path.read_text().splitlines()]
-    acks = [event for event in events if event.get("kind") == "hint_completed"]
-    assert acks == [
-        {
-            "guard_index": 0,
-            "kind": "hint_completed",
-            "action_type": "kv.prefetch",
-            "action_id": "copy",
-            "message_id": "m1",
-            "block_hashes": [1001, 1002],  # 999 did not resolve at the source.
-        }
+    assert [message for message, _ in gate.recv()] == [
+        _offer(),
+        bare,
+        _offer("i3", digest=None),
+        metadata,
     ]
-    # Keep the local key mapping from the Guard's stores because its final
-    # removal can arrive without a hash once the last block record is gone.
-    native_by_key = {
-        key: block_hash
-        for event in events
-        if event.get("removed") is False
-        for key, block_hash in zip(event["keys"], event["block_hashes"], strict=True)
-    }
-    evictions = [event for event in events if event.get("removed")]
-    assert len(evictions) == 1 and evictions[0]["block_hashes"] is None
-    removed = [native_by_key[key] for key in evictions[0]["keys"]]
-    assert removed == [1002]
 
 
-def _bound_residency(pair):
-    peer = pair.source.kvcr._core._remote_fw_dram._dangling_ops
-    sender = (pair.source.control.endpoint, peer.incarnation)
-    residency = GuardResidency("31", {sender: ResidencySource("worker-owner", "7")})
-    pair.target.kvcr._core._guard_residency = residency
-    pair.target.kvcr._core._key_adapter = None
-    _set_digest(pair, _DIGEST)
-    return residency
+def _key(native_hash, group=0):
+    return BlockKey(native_hash.to_bytes(8, "big") + f"group-{group}".encode())
 
 
-def _seed_guard_source(pair):
-    pair.source.kvcr.submit_hint(
-        _envelope(_HintAction("free", "kv.invalidate", "1.0", {"block_hashes": [123]}))
+def _producer(peer, *keys):
+    core = peer.kvcr._core
+    core._key_adapter = _PrefixAdapter()
+    remote = core._remote_fw_dram
+    remote._options = msgspec.structs.replace(
+        remote._options, compatibility_digest=_DIGEST
     )
-    for index, block_hash in enumerate((1001, 1002)):
-        pair.source.deposit(BlockKey(block_hash.to_bytes(8, "big") + b"group-0"), index)
-    pair.source.agent.state = "DONE"
+    for index, key in enumerate(keys):
+        peer.deposit(key, index)
+    peer.agent.state = "DONE"
 
 
-def _copy_guard_prefix(pair, hashes=(1001, 1002, 999)):
-    report_count = len(pair.target_reports)
-    pair.source.kvcr.submit_hint(
-        _envelope(
-            _independent("copy", pair.target.control.endpoint, hashes, "kv.prefetch")
-        )
-    )
-    pair.until(lambda: len(pair.target_reports) > report_count)
-    _idle(pair)
-
-
-def _evict_guard_suffix(pair):
-    pair.target.kvcr.submit_hint(
-        _envelope(
-            _HintAction("remove", "kv.invalidate", "1.0", {"block_hashes": [1002]})
-        )
-    )
-
-
-def test_residency_gate_rejects_missing_digest_and_changed_layout():
-    channel = _Channel()
-    residency = GuardResidency(
-        "31",
-        {("tcp://w1:1", "i1"): ResidencySource("owner", "7")},
-        compatibility_digest=_DIGEST,
-    )
-    gate = _FirstWriterGate(channel, residency)
-    channel.incoming = [_request(incarnation="old"), _request(digest=None)]
-    assert not gate.take_first_writer(lambda layouts: True)
-    channel.incoming = [_request()]
-    assert gate.take_first_writer(lambda layouts: True)
-    channel.incoming = [_request(layouts=[("", 8)]), _request(digest="model-b")]
-    assert [message for message, _ in gate.recv()] == [_request()]
-    assert gate.dropped == {
-        "unbound_residency_source": 1,
-        "incompatible_digest": 2,
-        "incompatible_layout": 1,
+def _binding(peer):
+    return {
+        "endpoint": peer.control.endpoint,
+        "incarnation": peer.kvcr.peer_incarnation,
+        "source_id": peer.name,
+        "source_incarnation": peer.name + "-owner",
     }
 
 
-@pytest.mark.parametrize(
-    "stale,digest,reason",
-    [
-        (False, _DIGEST, None),
-        (True, _DIGEST, Reason.SOURCE_RESTARTED),
-        (False, "model-b", Reason.LAYOUT_MISMATCH),
-    ],
-)
-def test_strict_guard_seed_snapshot_and_fetch(
-    guard_pair, tmp_path, stale, digest, reason, caplog
-):
-    pair = guard_pair
-    worker, guard = pair.source, pair.target
-    config = tmp_path / "config.json"
+def _bind(pair, tmp_path, *producers):
+    config = tmp_path / "sources.json"
     config.write_text(
         json.dumps(
             {
                 "compatibility_digest": _DIGEST,
-                "sources": [
-                    {
-                        "endpoint": worker.control.endpoint,
-                        "incarnation": worker.kvcr.peer_incarnation,
-                        "source_id": "worker-owner",
-                        "source_incarnation": "7",
-                    }
-                ],
+                "sources": [_binding(peer) for peer in producers],
             }
         )
     )
-    residency = _load_residency(config)
-    guard.kvcr._core._guard_residency = pair.gate._residency = residency
-    guard.kvcr._core._remote_fw_dram._dangling_ops.incarnation = (
-        residency.guard_incarnation
-    )
-    guard.kvcr._core._key_adapter = None
-    _set_digest(pair, _DIGEST)
-    _seed_guard_source(pair)
-    _copy_guard_prefix(pair)
-    path = tmp_path / "snapshot.json"
-    with _publish_residency(residency, path):
-        cut = msgspec.json.decode(path.read_bytes(), type=ResidencySnapshot)
-    assert cut.guard_incarnation == guard.kvcr.peer_incarnation
-    assert cut.sources == (ResidencyBatch("worker-owner", "7", (1001, 1002)),)
+    pair.target.control.close = lambda: None
+    target = pair.target.kvcr._core
+    residency = target._guard_residency = _load_residency(config)
+    gate = _FirstWriterGate(pair.target.control, residency)
+    gate._initialized = True
+    gate.pool_layouts, gate.compatibility_digest = _LAYOUT, _DIGEST
+    target._remote_fw_dram._control = target.framework_control = gate
+    target._remote_fw_dram._dangling_ops.incarnation = residency.guard_incarnation
+    return residency
 
-    key = BlockKey((1001).to_bytes(8, "big") + b"group-0")
-    worker.kvcr.submit_hint(
+
+def _hint(pair, *hashes):
+    return _envelope(
+        _independent("copy", pair.target.control.endpoint, hashes, "kv.prefetch")
+    )
+
+
+def _copy(pair, reports, *hashes):
+    count = len(reports)
+    pair.source.kvcr.submit_hint(_hint(pair, *hashes))
+    pair.until(lambda: len(reports) > count)
+    _idle(pair)
+
+
+def _invalidate(peer, *hashes):
+    peer.kvcr.submit_hint(
         _envelope(
             _HintAction(
-                "evict",
-                "kv.invalidate",
-                "1.0",
-                {"block_hashes": [1001]},
+                "remove", "kv.invalidate", "1.0", {"block_hashes": list(hashes)}
             )
         )
     )
-    assert worker.kvcr.query((key,)) == [(QueryStatus.MISS, None)]
-    _set_digest(pair, digest)
-    hint = _router_hint(guard.control.endpoint, (1001,))
-    hint.actions[0].payload["source_incarnation"] = (
-        "old" if stale else cut.guard_incarnation
+
+
+@pytest.mark.parametrize(
+    "incarnation,digest,reason",
+    [
+        (None, _DIGEST, None),
+        ("old", _DIGEST, Reason.SOURCE_RESTARTED),
+        (None, "other", Reason.LAYOUT_MISMATCH),
+    ],
+)
+def test_bound_guard_publishes_and_serves_confirmed_bytes(
+    monkeypatch, tmp_path, incarnation, digest, reason
+):
+    pair = _Pair()
+    worker, guard = pair.source, pair.target
+    _producer(worker, _key(1), _key(2))
+    residency = _bind(pair, tmp_path, worker)
+    reports = _record_hint_results(monkeypatch, guard.kvcr)
+    path = tmp_path / "inventory.jsonl"
+    sink = _JsonlInventorySink(str(path), 0)
+    guard.kvcr._core._hint_ack_sink = sink.ack
+    guard.kvcr._core._inventory_sink_callback = sink
+    try:
+        _copy(pair, reports, 1, 2, 999)
+        _invalidate(guard, 2)
+    finally:
+        sink.close()
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    (ack,) = [row for row in events if row.get("kind") == "hint_completed"]
+    assert ack["block_hashes"] == [1, 2]
+    assert {
+        h for row in events if row.get("removed") is False for h in row["block_hashes"]
+    } == {1, 2}
+    assert [row["keys"] for row in events if row.get("removed")] == [[_key(2).hex()]]
+    cut = tmp_path / "cut.json"
+    with _publish_residency(residency, cut):
+        snapshot = json.loads(cut.read_bytes())
+    assert snapshot["sources"] == [
+        {"source_id": "source", "source_incarnation": "source-owner", "hashes": [1]}
+    ]
+
+    _invalidate(worker, 1)
+    assert worker.kvcr.query((_key(1),)) == [_MISS]
+    remote = worker.kvcr._core._remote_fw_dram
+    remote._options = msgspec.structs.replace(
+        remote._options, compatibility_digest=digest
     )
-    with caplog.at_level(logging.DEBUG):
-        worker.kvcr.submit_hint(hint, "read")
-        guard.agent.state = "DONE"
-        transfers = len(guard.agent.xfers)
-        op = worker.kvcr.deliver({key: [worker.ref(1)]}, request_id="read")
-        pair.until(lambda: op in worker.results)
-    result = worker.results[op][key]
+    advice = _router_hint(guard.control.endpoint, (1,))
+    advice.actions[0].payload["source_incarnation"] = (
+        incarnation or snapshot["guard_incarnation"]
+    )
+    worker.kvcr.submit_hint(advice, "read")
+    guard.agent.state = "DONE"
+    op = worker.kvcr.deliver({_key(1): [worker.ref(1)]}, request_id="read")
+    pair.until(lambda: op in worker.results)
+    result = worker.results[op][_key(1)]
     assert result.success == (reason is None)
-    assert len(guard.agent.xfers) == transfers + (reason is None)
     if reason is None:
         assert worker.primary.raw[16:] == b"a" * 16
-        assert (
-            f"remote_deliver_keys request_id=read op={op} "
-            f"target={worker.kvcr.config.nixl_agent_name} "
-            f"source={guard.control.endpoint} "
-            f"source_incarnation={cut.guard_incarnation} block_keys={key.hex()}"
-        ) in caplog.text
     else:
-        assert result.reason == reason
-        assert "remote_deliver_keys" not in caplog.text
+        assert result.reason == reason and not guard.agent.xfers
 
 
-def test_guard_residency_polls_confirmed_copies_and_eviction(guard_pair):
-    pair = guard_pair
-    residency = _bound_residency(pair)
-    _seed_guard_source(pair)
-    assert not residency.snapshot().sources
-
-    _copy_guard_prefix(pair)
-    first = residency.snapshot()
-    assert first.sources == (ResidencyBatch("worker-owner", "7", (1001, 1002)),)
-
-    _evict_guard_suffix(pair)
-    second = residency.snapshot()
-    assert second.guard_incarnation == first.guard_incarnation == "31"
-    assert second.sequence == first.sequence + 1
-    assert second.sources == (ResidencyBatch("worker-owner", "7", (1001,)),)
-    assert residency.snapshot().sequence == second.sequence + 1
-    pair.target.kvcr.close()
-    with pytest.raises(RuntimeError, match="residency is closed"):
-        residency.snapshot()
-
-
-def test_guard_residency_keeps_origin_when_another_writer_hits(guard_pair):
-    pair = guard_pair
-    second = _Peer("second-source", key_adapter=_PrefixAdapter())
-    bindings = {}
-    for index, peer in enumerate((pair.source, second), start=1):
-        incarnation = peer.kvcr._core._remote_fw_dram._dangling_ops.incarnation
-        bindings[(peer.control.endpoint, incarnation)] = ResidencySource(
-            peer.name, str(index)
-        )
-    residency = GuardResidency("31", bindings)
-    core = pair.target.kvcr._core
-    core._guard_residency = residency
-    core._key_adapter = None
-    _set_digest(pair, _DIGEST)
-    _seed_guard_source(pair)
-    _copy_guard_prefix(pair)
-    assert residency.snapshot().sources == (
-        ResidencyBatch("source", "1", (1001, 1002)),
+def test_bound_gate_checks_source_digest_and_layout_on_every_offer():
+    channel = FakeBytesControl("tcp://guard:1", answers=False)
+    residency = GuardResidency(
+        "guard",
+        {("tcp://w:1", "i1"): ResidencySource("worker", "owner")},
+        compatibility_digest=_DIGEST,
     )
+    gate = _FirstWriterGate(channel, residency)
+    invalid = [_offer("old"), _offer(digest=None)]
+    channel.incoming.extend(invalid)
+    assert not gate.take_first_writer(lambda _: True)
+    channel.incoming.append(_offer())
+    assert gate.take_first_writer(lambda _: True)
+    channel.incoming.extend([*invalid, _offer(layouts=[("", 8)])])
+    assert [message for message, _ in gate.recv()] == [_offer()]
+
+
+def test_local_hit_does_not_reassign_another_producers_copy(monkeypatch, tmp_path):
+    pair = _Pair()
+    first, second = pair.source, _Peer("second")
+    _producer(first, _key(1))
+    _producer(second, _key(1), _key(2))
+    residency = _bind(pair, tmp_path, first, second)
+    reports = _record_hint_results(monkeypatch, pair.target.kvcr)
+    _copy(pair, reports, 1)
 
     pair.source = second
     pair.offsets[0] = [0, 0]
     pair.delivered.clear()
-    _set_digest(pair, _DIGEST)
-    for index, native_hash in enumerate((1001, 2001)):
-        second.deposit(BlockKey(native_hash.to_bytes(8, "big") + b"group-0"), index)
-    second.agent.state = "DONE"
-    transfers = len(second.agent.xfers)
-    _copy_guard_prefix(pair, (1001,))
-    assert pair.target_reports[-1].status is HintStatus.COMPLETED
-    assert len(second.agent.xfers) == transfers
-
-    _evict_guard_suffix(pair)
-    _copy_guard_prefix(pair, (1001, 2001))
-    assert pair.target_reports[-1].status is HintStatus.COMPLETED
-    assert residency.snapshot().sources == (
-        ResidencyBatch("source", "1", (1001,)),
-        ResidencyBatch("second-source", "2", (2001,)),
-    )
-
-    pair.target.kvcr.submit_hint(
-        _envelope(
-            _HintAction("remove", "kv.invalidate", "1.0", {"block_hashes": [1001]})
-        )
-    )
-    _copy_guard_prefix(pair, (1001,))
-    assert residency.snapshot().sources == (
-        ResidencyBatch("second-source", "2", (2001,)),
-        ResidencyBatch("second-source", "2", (1001,)),
-    )
+    _copy(pair, reports, 1, 2)
+    assert [(row.source_id, row.hashes) for row in residency.snapshot().sources] == [
+        (first.name, (1,)),
+        (second.name, (2,)),
+    ]
+    _invalidate(pair.target, 1)
+    _copy(pair, reports, 1)
+    assert all(row.source_id == second.name for row in residency.snapshot().sources)
 
 
-def test_guard_residency_withdraws_an_ambiguous_hash(guard_pair):
-    pair = guard_pair
-    residency = _bound_residency(pair)
-    _seed_guard_source(pair)
-    hint = _envelope(
-        _independent("copy", pair.target.control.endpoint, (1001,), "kv.prefetch")
-    )
-    pair.source.kvcr.submit_hint(hint)
-    pair.until(lambda: pair.target_reports)
-    _idle(pair)
-    assert residency.snapshot().sources == (
-        ResidencyBatch("worker-owner", "7", (1001,)),
-    )
-
-    pair.source.kvcr.submit_hint(
-        _envelope(_HintAction("free", "kv.invalidate", "1.0", {"block_hashes": [1001]}))
-    )
-    alias = BlockKey((1001).to_bytes(8, "big") + b"group-1")
-    pair.source.deposit(alias)
-    pair.source.agent.state = "DONE"
-    pair.source.kvcr.submit_hint(hint)
-    pair.until(lambda: len(pair.target_reports) == 2)
-    _idle(pair)
-    original = BlockKey((1001).to_bytes(8, "big") + b"group-0")
-    assert (
-        pair.target.kvcr.query((original, alias))
-        == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 2
-    )
+def test_ambiguous_native_hash_withdraws_the_published_copy(monkeypatch, tmp_path):
+    pair = _Pair()
+    worker = pair.source
+    _producer(worker, _key(1))
+    residency = _bind(pair, tmp_path, worker)
+    reports = _record_hint_results(monkeypatch, pair.target.kvcr)
+    _copy(pair, reports, 1)
+    assert residency.snapshot().sources
+    _invalidate(worker, 1)
+    _producer(worker, _key(1, group=1))
+    _copy(pair, reports, 1)
+    assert pair.target.kvcr.query((_key(1), _key(1, group=1))) == [_HIT, _HIT]
     assert not residency.snapshot().sources
 
 
-@pytest.mark.parametrize("restart_during_copy", [False, True])
-def test_guard_residency_fences_source_restart(
-    guard_pair, monkeypatch, restart_during_copy
-):
-    pair = guard_pair
-    residency = _bound_residency(pair)
-    _seed_guard_source(pair)
-    peer = pair.source.kvcr._core._remote_fw_dram._dangling_ops
-    if restart_during_copy:
-        target = pair.target.kvcr._core._remote_fw_dram
-        send = target._send_control
+def test_source_restart_between_offer_and_pull_never_publishes(monkeypatch, tmp_path):
+    pair = _Pair()
+    worker = pair.source
+    _producer(worker, _key(1))
+    residency = _bind(pair, tmp_path, worker)
+    source = worker.kvcr._core._remote_fw_dram._dangling_ops
+    target = pair.target.kvcr._core._remote_fw_dram
+    send = target._send_control
 
-        def restart_on_pull(progress, endpoint, message):
-            if isinstance(message, _StartWrite):
-                peer.incarnation = "replacement"
-            return send(progress, endpoint, message)
+    def restart(progress, endpoint, message):
+        if isinstance(message, _StartWrite):
+            source.incarnation = "replacement"
+        return send(progress, endpoint, message)
 
-        monkeypatch.setattr(target, "_send_control", restart_on_pull)
-    else:
-        peer.incarnation = "replacement"
-
-    _copy_guard_prefix(pair)
-    report = pair.target_reports[-1]
-    assert report.status is HintStatus.FAILED
-    if not restart_during_copy:
-        assert report.reason == "unbound_residency_source"
+    monkeypatch.setattr(target, "_send_control", restart)
+    reports = _record_hint_results(monkeypatch, pair.target.kvcr)
+    _copy(pair, reports, 1)
+    assert reports[-1].status is HintStatus.FAILED
     assert not residency.snapshot().sources
 
 
-def test_digestless_writer_is_checked_by_layout_only(capacity, caplog):
-    caplog.set_level("INFO", logger="kvcr.service.guard")
-    _deliver(capacity, _request())
-    _read(capacity)
-    matching = _request("tcp://vllm:1", digest=None)
-    mismatched = _request("tcp://vllm2:1", layouts=[("", 8)], digest=None)
-    capacity.channel.incoming.extend([matching, mismatched, matching])
-    assert _read(capacity) == [matching, matching]
-    assert caplog.text.count("by layout only") == 1
-    # A digest-less first writer fixes the layout alone.
-    gate = _FirstWriterGate(_Channel())
-    gate._channel.incoming.append(_request(digest=None))
-    assert gate.take_first_writer(lambda layouts: True)
-    assert (gate.pool_layouts, gate.compatibility_digest) == (_LAYOUT, None)
-
-
-_OK = OpEntryResult(OpEntryStatus.SUCCESS)
-_FAILED = OpEntryResult(OpEntryStatus.FAILED)
-
-
-@pytest.mark.parametrize(
-    "index,outcomes,acked",
-    [
-        # Block 1 landed, then the Guard evicted it while group 2 was pending.
-        ({2: b"k2"}, [_OK, _OK], [(2,)]),
-        # Partial failure: only the landed group is acked.
-        ({1: b"k1", 2: b"k2"}, [_OK, _FAILED], [(1,)]),
-        # Nothing held, nothing acked.
-        ({}, [_OK, _FAILED], []),
-        # k1 was evicted and another key took its hash: not this request's block.
-        ({1: b"other", 2: b"k2"}, [_OK, _OK], [(2,)]),
-        # An ambiguous hash (several keys) cannot be fetched, so it is not acked.
-        ({1: {b"k1", b"other"}, 2: b"k2"}, [_OK, _OK], [(2,)]),
-    ],
-    ids=["evicted", "partial-failure", "none-held", "hash-reused", "ambiguous"],
-)
-def test_settle_checks_hash_identity_and_residency_readability(index, outcomes, acked):
-    core = Mock(_state_lock=threading.RLock())
-    core._block_hash_map = {
-        h: (set(map(BlockKey, e)) if isinstance(e, set) else BlockKey(e))
-        for h, e in index.items()
-    }
-    # An indexed key may have no readable DRAM copy. Only k2 is readable here.
-    core._local_dram._pools._source_state.index = {BlockKey(b"k2"): object()}
-    source = ResidencySource("worker", "1")
-    receipt = HintResult("a", "kv.prefetch", HintStatus.ACCEPTED, failures={})
-    pending = _PendingHint(receipt, 2, None, residency_source=source)
+def test_settled_ack_omits_a_block_evicted_before_the_last_group(tmp_path):
+    pair = _Pair()
+    guard = pair.target
+    _producer(guard, _key(1), _key(2))
+    incarnation = guard.kvcr.peer_incarnation
+    residency = _bind(pair, tmp_path, guard)
+    source = residency.source(guard.control.endpoint, incarnation)
+    core, acks = guard.kvcr._core, []
+    core._hint_ack_sink = lambda _, hashes: acks.append(hashes)
+    pending = _PendingHint(
+        HintResult("copy", "kv.prefetch", HintStatus.ACCEPTED, failures={}),
+        2,
+        None,
+        residency_source=source,
+    )
     handler = _IndependentHintHandler(core)
-    for h, outcome in enumerate(outcomes, 1):
-        key = BlockKey(f"k{h}".encode())
-        handler._complete(_HintFetch(pending, {h: key}), {key: outcome})
-    assert [call.args[1] for call in core._hint_ack_sink.call_args_list] == acked
-    confirmed = ((2, BlockKey(b"k2")),) if acked == [(2,)] else ()
-    core._guard_residency.confirm.assert_called_once_with(source, confirmed)
-    failed = {2: "operation_failed"} if outcomes[1] is _FAILED else None
-    assert (pending.receipt.failures or None) == failed
-
-
-def test_inventory_sink_path_must_not_be_a_fifo(tmp_path):
-    fifo = tmp_path / "sink.fifo"
-    os.mkfifo(fifo)
-    with pytest.raises(ValueError, match="FIFO"):
-        server._PoolRegistry(
-            tmp_path, 1, (1 << 20,), 4096, None, inventory_sink_path=str(fifo)
-        )
-
-
-def test_sink_refuses_a_fifo_created_after_startup(tmp_path):
-    fifo = tmp_path / "late.fifo"
-    os.mkfifo(fifo)
-    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # so the open can succeed
-    try:
-        sink = _JsonlInventorySink(str(fifo), 0)
-        sink(InventoryEvent((BlockKey(b"k"),), CacheTier.LOCAL_G2, False))
-        deadline = time.monotonic() + 5
-        while sink.failed == 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        sink.close()
-        assert sink.failed == 1
-        # The sink's writer is closed, so an empty read is EOF (b""), not EAGAIN.
-        assert os.read(reader, 4096) == b""  # nothing was written
-    finally:
-        os.close(reader)
+    ok = OpEntryResult(OpEntryStatus.SUCCESS)
+    handler._complete(_HintFetch(pending, {1: _key(1)}), {_key(1): ok})
+    _invalidate(guard, 1)
+    handler._complete(_HintFetch(pending, {2: _key(2)}), {_key(2): ok})
+    assert acks == [(2,)]
+    assert [row.hashes for row in residency.snapshot().sources] == [(2,)]

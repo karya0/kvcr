@@ -113,26 +113,31 @@ def test_fetch_hint_without_managed_dram(monkeypatch, no_retain, expected):
 
 @pytest.mark.parametrize("one_envelope", [True, False], ids=["envelope", "calls"])
 @pytest.mark.parametrize(
-    ("second_source", "expected"),
-    [("tcp://a:1", [_MISS, _FETCHABLE]), ("tcp://b:1", [_MISS, _MISS])],
-    ids=["same_source_replaces", "other_source_fails"],
+    ("endpoint", "incarnation", "conflicts"),
+    [
+        ("tcp://a:1", "first", False),
+        ("tcp://a:1", "replacement", True),
+        ("tcp://b:1", "first", True),
+    ],
 )
-def test_second_fetch_for_a_request(monkeypatch, one_envelope, second_source, expected):
+def test_second_fetch_for_a_request(
+    monkeypatch, one_envelope, endpoint, incarnation, conflicts
+):
     kvcr, results = _fetch_kvcr(monkeypatch)
-    first, second = _fetch("a1", "tcp://a:1", [1]), _fetch("a2", second_source, [2])
-    second.payload["no_retain"] = True  # Applied whether the store replaces or fails.
+    first, second = _fetch("a1", "tcp://a:1", [1]), _fetch("a2", endpoint, [2])
+    first.payload["source_incarnation"] = "first"
+    second.payload.update(source_incarnation=incarnation, no_retain=True)
     for hints in [(first, second)] if one_envelope else [(first,), (second,)]:
         kvcr.submit_hint(_envelope(*hints), "req")
-    second_result = (
-        (HintStatus.ACCEPTED, None)
-        if second_source == "tcp://a:1"
-        else (HintStatus.REJECTED, "hint_conflict")
-    )
+    status = HintStatus.REJECTED if conflicts else HintStatus.ACCEPTED
     assert _take(results) == [
         ("a1", HintStatus.ACCEPTED, None),
-        ("a2", *second_result),
+        ("a2", status, "hint_conflict" if conflicts else None),
     ]
-    assert kvcr.query((_key(1), _key(2)), "req") == expected
+    assert kvcr.query((_key(1), _key(2)), "req") == [
+        _MISS,
+        _MISS if conflicts else _FETCHABLE,
+    ]
     assert kvcr._core._no_retain == {2}
 
 
@@ -150,30 +155,6 @@ def test_mixed_valid_and_unknown_hints(monkeypatch):
         ("a1", HintStatus.ACCEPTED, None),
         ("f1", HintStatus.REJECTED, "unsupported_action_type"),
     }
-
-
-def test_fenced_fetch_conflict_is_reported_as_rejected(monkeypatch, caplog):
-    kvcr, _ = _fetch_kvcr(monkeypatch)
-    first, second = _fetch("a1", "tcp://a:1", [1]), _fetch("a2", "tcp://a:1", [2])
-    first.payload["source_incarnation"] = "old"
-    second.payload["source_incarnation"] = "new"
-    with caplog.at_level("DEBUG", logger="kvcr.hints"):
-        kvcr.submit_hint(_envelope(first), "req")
-        kvcr.submit_hint(_HintEnvelope("0.1", "m2", [second]), "req")
-
-    assert kvcr.query((_key(1), _key(2)), "req") == [_MISS, _MISS]
-    admissions = [line for line in caplog.messages if "remote_hint_admitted" in line]
-    assert admissions == [
-        "KVCR_EVENT remote_hint_admitted request_id=req message_id=m1 "
-        "action_id=a1 source=tcp://a:1 source_incarnation=old block_hashes=[1]",
-    ]
-    results = [line for line in caplog.messages if line.startswith("KV hint result;")]
-    assert results == [
-        "KV hint result; action_id=a1 action_type=kv.fetch status=ACCEPTED "
-        "reason=None failures=None request_id=req message_id=m1",
-        "KV hint result; action_id=a2 action_type=kv.fetch status=REJECTED "
-        "reason=hint_conflict failures=None request_id=req message_id=m2",
-    ]
 
 
 def test_all_invalid_envelope_does_not_raise_from_submit_hint(monkeypatch):

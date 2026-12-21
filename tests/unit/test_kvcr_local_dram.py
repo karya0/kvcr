@@ -115,8 +115,6 @@ def test_local_deposit_deduplicates_and_evicts_fifo(monkeypatch, caplog, history
         agent,
         local,
         2,
-        # Hashes on stored events: test_kvcr_remote_target. The removed-event hash
-        # rule (kept while any tier holds the key) is not tested here.
         lambda event: events.append(
             InventoryEvent(event.keys, event.tier, event.removed)
         ),
@@ -246,10 +244,8 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     journal.publish.return_value = True
     _attach_journal(kvcr._core._local_dram._pools, journal)
     events = []
-    kvcr._core._inventory_sink_callback = (  # hashes: test_kvcr_remote_target
-        lambda event: events.append(
-            InventoryEvent(event.keys, event.tier, event.removed)
-        )
+    kvcr._core._inventory_sink_callback = lambda event: events.append(
+        InventoryEvent(event.keys, event.tier, event.removed)
     )
     key = BlockKey(b"layered")
     layout = ["swa:a", "swa:b", "swa:c"]

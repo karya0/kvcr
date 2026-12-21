@@ -1049,20 +1049,17 @@ class _RemoteFWDram:
             return
         expected = payload.source_incarnation
         residency = self._kvcr._guard_residency
-        strict_digest = (
-            residency.compatibility_digest if residency is not None else None
-        )
-        if (
-            strict_digest is not None or expected is not None
-        ) and expected != self._dangling_ops.incarnation:
+        if (residency is not None or expected is not None) and (
+            expected != self._dangling_ops.incarnation
+        ):
             # Another process was quoted: refuse pre-submit so the target retries
             # once quoting us, instead of failing the request natively.
             self._refuse_start_write(
                 progress, payload, op_handle, Reason.SOURCE_RESTARTED.value
             )
             return
-        if strict_digest is not None and (
-            payload.compatibility_digest != strict_digest
+        if residency is not None and (
+            payload.compatibility_digest != residency.compatibility_digest
             or payload.pool_layouts != self._kvcr.pool_layouts
         ):
             self._refuse_start_write(

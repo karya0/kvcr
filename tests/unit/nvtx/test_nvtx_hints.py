@@ -50,11 +50,8 @@ def test_batch_hint_traces(recording, monkeypatch, level, scenario):
         assert len(payloads(recording, "hint.used")) == (0 if level == "off" else 2)
         assert not kvcr._core._remote_fw_dram._request_hints["request"].failed
         kvcr.submit_hint(_router_hint("tcp://other:2", [3]), "request")
-        assert [(result.status, result.reason) for result in results] == [
-            (HintStatus.ACCEPTED, None),
-            (HintStatus.ACCEPTED, None),
-            (HintStatus.REJECTED, "hint_conflict"),
-        ]
+        assert results[-1].status is HintStatus.REJECTED
+        assert results[-1].reason == "hint_conflict"
         failed = kvcr.deliver({BlockKey(b"k"): [_mem_descriptor()]}, "request")
         assert not dict(kvcr.poll_completed())[failed][BlockKey(b"k")].success
         start_writes = [_decode_control_message(raw) for _, raw in control.sent]

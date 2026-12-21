@@ -95,17 +95,12 @@ class _PoolRegistry:
             raise ValueError("a capacity-only Guard service runs exactly one Guard")
         if residency is not None and control is None:
             raise ValueError("Guard residency requires a capacity-only Guard")
-        # Every Guard opens the sink path itself; lines on a shared FIFO can
-        # interleave, so only a regular file (or a missing path) is accepted.
-        if inventory_sink_path is not None:
-            try:
-                is_fifo = stat.S_ISFIFO(os.stat(inventory_sink_path).st_mode)
-            except OSError:
-                is_fifo = False
-            if is_fifo:
-                raise ValueError(
-                    f"--inventory-sink-path must not be a FIFO: {inventory_sink_path}"
-                )
+        if inventory_sink_path:
+            with contextlib.suppress(OSError):
+                if stat.S_ISFIFO(os.stat(inventory_sink_path).st_mode):
+                    raise ValueError(
+                        f"inventory sink must not be a FIFO: {inventory_sink_path}"
+                    )
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
@@ -228,7 +223,6 @@ class _PoolRegistry:
         tier_config: _TierConfig,
         liveness: PidfdLiveness,
         control_bind: tuple[str, int],
-        control_advertise_host: str | None = None,
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give a pool group to a primary and return its Guard endpoint.
 
@@ -237,9 +231,7 @@ class _PoolRegistry:
         """
         if self._refusing.is_set():
             raise KVCRServiceError("KVCR pool registry is closed")
-        return self._guard(guard_index).claim(
-            liveness, tier_config, control_bind, control_advertise_host
-        )
+        return self._guard(guard_index).claim(liveness, tier_config, control_bind)
 
     def release(self, guard_index: int, lease: "_Lease") -> None:
         self._guard(guard_index).release(lease)
@@ -492,11 +484,7 @@ class _ThreadingUnixServer(
         request: _Claim,
         liveness: PidfdLiveness,
     ) -> "tuple[_Granted, tuple[int, int, _Lease]]":
-        # None: a capacity-only Guard, which refuses the claim itself.
-        if (
-            self.compatibility_digest is not None
-            and request.compatibility_digest != self.compatibility_digest
-        ):
+        if self.compatibility_digest not in (None, request.compatibility_digest):
             raise KVCRServiceError(
                 "KVCR compatibility digest does not match the service"
             )
@@ -508,7 +496,6 @@ class _ThreadingUnixServer(
             request.tier_config,
             liveness,
             (request.control_host, request.control_port),
-            request.control_advertise_host,
         )
         if guard is None:
             raise KVCRServiceError("KVCR claim succeeded without a Guard")
@@ -763,21 +750,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="pool_sizes_bytes",
         required=True,
     )
-    parser.add_argument(
-        "--compatibility-digest",
-        help="required for claim mode; refused with --control-port",
-    )
-    parser.add_argument(
-        "--control-port",
-        type=int,
-        help="capacity-only Guard: serve this control port with no claimant; the "
-        "first writer fixes the pool layout and digest (requires --guard-count 1)",
-    )
+    parser.add_argument("--compatibility-digest", help="claim-mode digest")
+    parser.add_argument("--control-port", type=int, help="serve without a claimant")
     parser.add_argument("--control-host", default="0.0.0.0")
-    parser.add_argument(
-        "--control-advertise-host",
-        help="host peers reach the capacity-only Guard at (e.g. the pod IP)",
-    )
+    parser.add_argument("--control-advertise-host", help="capacity Guard peer address")
     parser.add_argument("--health-host", default="127.0.0.1")
     parser.add_argument(
         "--health-port", type=int, help="enable /live and /ready HTTP probes"
@@ -798,22 +774,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=int(_STARTUP_TIMEOUT_SECONDS),
         help="Guard core preparation and startup budget (default: %(default)s s)",
     )
-    parser.add_argument(
-        "--inventory-sink-path",
-        help="Guard inventory transport (registrar feed): append each Guard "
-        "inventory event and hint_completed ack to this file as a JSON line "
-        "(keys and bytes hashes as hex) for the Dynamo dram_guard registrar",
-    )
-    parser.add_argument(
-        "--residency-config",
-        type=Path,
-        help="trusted JSON with a compatibility digest and explicit source bindings",
-    )
-    parser.add_argument(
-        "--residency-snapshot-path",
-        type=Path,
-        help="publish full JSON residency cuts to a private, shared volume",
-    )
+    parser.add_argument("--inventory-sink-path", help="append inventory and ACK JSONL")
+    parser.add_argument("--residency-config", type=Path, help="producer bindings")
+    parser.add_argument("--residency-snapshot-path", type=Path, help="snapshot file")
     parser.add_argument(
         "--disable-hugepages",
         action="store_true",
@@ -826,31 +789,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("KVCR_LOG_LEVEL", "INFO"),
     )
     args = parser.parse_args(argv)
+    capacity_only = args.control_port is not None
+    if capacity_only == (args.compatibility_digest is not None):
+        parser.error("specify exactly one of --compatibility-digest or --control-port")
+    if args.guard_count < 1 or (capacity_only and args.guard_count != 1):
+        parser.error("require one Guard in capacity mode or at least one in claim mode")
+    if capacity_only and not 1 <= args.control_port <= 65535:
+        parser.error("--control-port must be between 1 and 65535")
+    if args.control_advertise_host is not None and not capacity_only:
+        parser.error("--control-advertise-host requires --control-port")
     if bool(args.residency_config) != bool(args.residency_snapshot_path):
         parser.error("--residency-config and --residency-snapshot-path are paired")
-    if args.residency_config is not None and (
-        args.control_port is None or args.control_advertise_host is None
-    ):
-        parser.error(
-            "Guard residency requires --control-port and --control-advertise-host"
-        )
-    if args.guard_count < 1:
-        parser.error("--guard-count must be at least 1")
-    if args.control_port is None:
-        if args.compatibility_digest is None:
-            parser.error("--compatibility-digest is required without --control-port")
-        if args.control_advertise_host is not None:
-            parser.error("--control-advertise-host requires --control-port")
-    else:
-        if not 1 <= args.control_port <= 65535:
-            parser.error("--control-port must be between 1 and 65535")
-        if args.guard_count != 1:
-            parser.error("--control-port requires --guard-count 1")
-        if args.compatibility_digest is not None:
-            parser.error(
-                "--compatibility-digest is refused with --control-port; "
-                "the first writer sets it"
-            )
+    if args.residency_config and not args.control_advertise_host:
+        parser.error("Guard residency requires --control-advertise-host")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):

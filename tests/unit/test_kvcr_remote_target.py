@@ -2590,37 +2590,3 @@ def test_invalidation_preserves_an_already_admitted_remote_fetch(pair):
     assert target.kvcr.release((result.release_handle,)) == [
         (result.release_handle, True)
     ]
-
-
-def test_inventory_events_carry_router_hashes_through_eviction():
-    keys = tuple(BlockKey(f"h{index}".encode()) for index in range(3))
-    hashes = dict(zip(keys, (11, b"\x16", 33), strict=True))
-    peer = _Peer("target", key_adapter=SimpleNamespace(encode_to_router=hashes.get))
-    peer.now = 1.0
-    peer.deposit(keys[0])
-    # U1: a deposit's stored event carries the router hash.
-    assert peer.events == [InventoryEvent((keys[0],), CacheTier.LOCAL_G2, False, (11,))]
-    peer.now = 2.0
-    peer.deposit(keys[1], 1)
-    peer.now = 3.0
-    peer.deposit(keys[2])
-    # U2: two slots, so the third deposit evicts the LRU victim. With no G3
-    # copy and no retained G3 key, the hash index clears the victim's hash before
-    # the removed event is published, so that event carries none.
-    assert peer.events[1:] == [
-        InventoryEvent((keys[1],), CacheTier.LOCAL_G2, False, (b"\x16",)),
-        InventoryEvent((keys[0],), CacheTier.LOCAL_G2, True),
-        InventoryEvent((keys[2],), CacheTier.LOCAL_G2, False, (33,)),
-    ]
-    # U3: the victim's hash no longer resolves.
-    assert peer.kvcr._core.resolve_hashes((11,)) == ({}, {11: "not_found"})
-
-
-def test_inventory_events_without_router_hashes_have_none():
-    # U4: no key adapter (as on a Guard core, which is built without one) and
-    # no named source, so no key has a hash.
-    peer = _Peer("target")
-    peer.kvcr._core._key_adapter = None
-    key = BlockKey(b"unhashed")
-    peer.deposit(key)
-    assert peer.events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]

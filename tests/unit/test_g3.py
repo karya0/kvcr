@@ -514,8 +514,6 @@ def test_g3_builtin_policy_eviction_order(
         local,
         slot_count=2,
         policy=policy,
-        # Hashes on stored events: test_kvcr_remote_target. The removed-event hash
-        # rule (kept while any tier holds the key) is not tested here.
         inventory_sink=lambda event: events.append(
             InventoryEvent(event.keys, event.tier, event.removed)
         ),
