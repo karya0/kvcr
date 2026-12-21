@@ -43,16 +43,11 @@ class _SourceBinding(ResidencySource, forbid_unknown_fields=True):
     endpoint: _Nonempty
     incarnation: _Nonempty
     rank: Annotated[int, msgspec.Meta(ge=0, le=2**32 - 1)] = 0
-
-
-class _ConfirmedCopy(msgspec.Struct, frozen=True):
-    native_id: int
-    key: str
-    generation: int
+    vllm_group_count: Annotated[int, msgspec.Meta(ge=1)] | None = None
 
 
 class _ConfirmedBatch(_SourceBinding, kw_only=True):
-    copies: tuple[_ConfirmedCopy, ...]
+    complete_native_ids: tuple[int, ...]
 
 
 class _ConfirmedSnapshot(msgspec.Struct, frozen=True):
@@ -224,7 +219,19 @@ class GuardResidency:
                 rows.append(
                     ResidencyBatch(source.source_id, source.source_incarnation, hashes)
                 )
-            elif isinstance(source, _SourceBinding):
+            elif isinstance(source, _SourceBinding) and source.vllm_group_count == 1:
+                # The hint protocol resolves one key per hash and refuses ambiguous
+                # hashes. Only a verified single-group vLLM layout can be complete.
+                # vLLM appends the group index to the hash as four big-endian bytes.
+                complete = tuple(
+                    h
+                    for h in hashes
+                    if len(key := confirmed[h][0]) >= 12
+                    and key[-4:] == bytes(4)
+                    and int.from_bytes(key[-12:-4], "big") == h
+                )
+                if not complete:
+                    continue
                 copy_rows.append(
                     _ConfirmedBatch(
                         source_id=source.source_id,
@@ -232,10 +239,8 @@ class GuardResidency:
                         endpoint=source.endpoint,
                         incarnation=source.incarnation,
                         rank=source.rank,
-                        copies=tuple(
-                            _ConfirmedCopy(h, confirmed[h][0].hex(), confirmed[h][1])
-                            for h in hashes
-                        ),
+                        vllm_group_count=source.vllm_group_count,
+                        complete_native_ids=complete,
                     )
                 )
         if guard_endpoint is not None:

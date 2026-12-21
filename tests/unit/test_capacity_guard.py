@@ -118,16 +118,13 @@ def _binding(peer):
     }
 
 
-def _bind(pair, tmp_path, *producers):
+def _bind(pair, tmp_path, *producers, vllm_group_count=None):
     config = tmp_path / "sources.json"
-    config.write_text(
-        json.dumps(
-            {
-                "compatibility_digest": _DIGEST,
-                "sources": [_binding(peer) for peer in producers],
-            }
-        )
-    )
+    sources = [_binding(peer) for peer in producers]
+    if vllm_group_count is not None:
+        for source in sources:
+            source["vllm_group_count"] = vllm_group_count
+    config.write_text(json.dumps({"compatibility_digest": _DIGEST, "sources": sources}))
     pair.target.control.close = lambda: None
     target = pair.target.kvcr._core
     residency = target._guard_residency = _load_residency(config)
@@ -368,13 +365,16 @@ def test_snapshot_publisher_resumes_after_transient_write_failure(
     assert json.loads(path.read_text())["sequence"] >= 3
 
 
-def test_copy_feed_binds_confirmed_generation_to_physical_source(monkeypatch, tmp_path):
+def test_copy_feed_publishes_only_complete_confirmed_ids(monkeypatch, tmp_path):
     pair = _Pair()
     worker, guard = pair.source, pair.target
     native_id = 10944118617442981928  # An unsigned native ID from the r24 capture.
-    key = BlockKey(native_id.to_bytes(8, "big") + bytes(24) + b"\0\0\0\1")
+    # The test adapter encodes the first eight bytes, unlike vLLM, so repeat
+    # the ID there to drive the real hint path while preserving the vLLM suffix.
+    native_bytes = native_id.to_bytes(8, "big")
+    key = BlockKey(native_bytes + bytes(16) + native_bytes + bytes(4))
     _producer(worker, key)
-    residency = _bind(pair, tmp_path, worker)
+    residency = _bind(pair, tmp_path, worker, vllm_group_count=1)
     reports = _record_hint_results(monkeypatch, guard.kvcr)
     _copy(pair, reports, native_id)
 
@@ -389,7 +389,8 @@ def test_copy_feed_binds_confirmed_generation_to_physical_source(monkeypatch, tm
         {
             **_binding(worker),
             "rank": 0,
-            "copies": [{"native_id": native_id, "key": key.hex(), "generation": 1}],
+            "vllm_group_count": 1,
+            "complete_native_ids": [native_id],
         },
     ]
 
@@ -398,7 +399,23 @@ def test_copy_feed_binds_confirmed_generation_to_physical_source(monkeypatch, tm
     _copy(pair, reports, native_id)
     next_cut = residency.snapshot(endpoint)
     assert next_cut.sequence > cut["sequence"]
-    assert next_cut.sources[0].copies[0].generation == 2
+    assert next_cut.sources[0].complete_native_ids == (native_id,)
     residency.close()
     with pytest.raises(RuntimeError, match="closed"):
         residency.snapshot(endpoint)
+
+
+@pytest.mark.parametrize(
+    "group_count, group, native_id", [(None, 0, 1), (2, 0, 1), (1, 1, 1), (1, 0, 2)]
+)
+def test_copy_feed_withholds_unverified_or_partial_copy(
+    tmp_path, group_count, group, native_id
+):
+    pair = _Pair()
+    worker = pair.source
+    residency = _bind(pair, tmp_path, worker, vllm_group_count=group_count)
+    source = residency.source(worker.control.endpoint, worker.kvcr.peer_incarnation)
+    assert source is not None
+    key = BlockKey((1).to_bytes(8, "big") + group.to_bytes(4, "big"))
+    residency.confirm(source, ((native_id, key),))
+    assert not residency.snapshot(pair.target.control.endpoint).sources
