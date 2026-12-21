@@ -25,6 +25,7 @@ from .parser import reject_hint
 from .results import HintResult, HintStatus
 
 if TYPE_CHECKING:
+    from ..backends.local_dram_pools import _LocalDramResidency
     from ..backends.remote_ops import _KeysToFetch
     from ..runtime.core import _KVCRCore
     from ..service.residency import ResidencySource
@@ -153,6 +154,9 @@ class _PendingHint:
     completed: list[tuple[int, BlockKey]] = field(default_factory=list)
     residency_source: ResidencySource | None = None
     source_incarnation: str | None = None
+    filled_residencies: dict[BlockKey, _LocalDramResidency] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -427,9 +431,18 @@ class _IndependentHintHandler(_HintHandler):
                 )
                 if pending.residency_source is not None:
                     readable = core._local_dram._pools._source_state.index
+                    # A local hit can succeed before the writer's other groups
+                    # settle. Only this hint's actual, still-resident fills count.
                     core._guard_residency.confirm(
                         pending.residency_source,
-                        tuple((h, key) for h, key in held if readable.get(key)),
+                        tuple(
+                            (h, key)
+                            for h, key in held
+                            if key in pending.filled_residencies
+                            and readable.get(key)
+                            and core._block_record_map[key].local_dram
+                            is pending.filled_residencies[key]
+                        ),
                     )
             if ack is not None and held:
                 ack(receipt, tuple(h for h, _ in held))

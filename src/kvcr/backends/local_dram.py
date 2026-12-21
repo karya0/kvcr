@@ -60,6 +60,7 @@ class _NamedSource:
     block_hashes: Mapping[BlockKey, int] | None = None
     handed_off: set[BlockKey] | None = None
     incarnation: str | None = None
+    filled_residencies: dict[BlockKey, _LocalDramResidency] | None = None
 
     def invalidate_cached(self, core: "_KVCRCore") -> None:
         """Send one invalidation for the complete local hits found so far."""
@@ -882,6 +883,15 @@ class _LocalDram:
                     if op is not None and key in op.remote_fill_keys:
                         op.remote_fill_keys.remove(key)
                         fill_request_id = op.request_id
+                        named = op.named_source
+                        if (
+                            key_success
+                            and source is CacheTier.REMOTE_G2
+                            and len(indices) == len(residency.slots)
+                            and named is not None
+                            and named.filled_residencies is not None
+                        ):
+                            named.filled_residencies[key] = residency
                         if not key_success and key not in op.results:
                             op.results[key] = failure
                             affected_residency_ops[op_id] = op

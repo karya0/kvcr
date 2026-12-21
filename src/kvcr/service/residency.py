@@ -6,7 +6,7 @@ import logging
 import os
 import tempfile
 import uuid
-from collections import OrderedDict
+from collections import deque
 from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -81,15 +81,19 @@ def _publish_residency(residency: "GuardResidency", path: Path):
     _write_residency_snapshot(residency.snapshot(), path)
 
     def publish() -> None:
+        failing = False
         while not stop.wait(1):
             try:
                 _write_residency_snapshot(residency.snapshot(), path)
             except RuntimeError:
                 return  # The Guard closes residency when it can no longer serve.
             except OSError:
-                # Stop refreshing the lease. The last cut expires at the reader.
-                logger.exception("Cannot publish Guard residency to %s", path)
-                return
+                # Readers can expire the last cut while writes are failing.
+                if not failing:
+                    logger.exception("Cannot publish Guard residency to %s", path)
+                failing = True
+            else:
+                failing = False
 
     thread = Thread(target=publish, name="kvcr-residency-publisher", daemon=True)
     thread.start()
@@ -123,11 +127,11 @@ class GuardResidency:
         self._lock = Lock()
         self._closed = False
         self._sequence = self._generation = 0
-        self._confirmed: dict[int, tuple[BlockKey, int, ResidencySource]] = {}
+        self._confirmed: dict[int, tuple[BlockKey, int]] = {}
         self._hash_by_key: dict[BlockKey, int] = {}
-        self._batches: OrderedDict[
-            tuple[ResidencySource, tuple[tuple[int, int], ...]], None
-        ] = OrderedDict()
+        self._batches: deque[tuple[ResidencySource, tuple[tuple[int, int], ...]]] = (
+            deque()
+        )
 
     def source(
         self, endpoint: str | None, incarnation: str | None
@@ -154,6 +158,7 @@ class GuardResidency:
     def confirm(
         self, source: ResidencySource, blocks: tuple[tuple[int, BlockKey], ...]
     ) -> None:
+        """Record fills from this source once, when their independent hint settles."""
         if not blocks or len(blocks) > _MAX_HASHES:
             return
         with self._lock:
@@ -161,27 +166,20 @@ class GuardResidency:
                 return
             members = []
             for native_hash, key in blocks:
-                current = self._confirmed.get(native_hash)
-                if current is None or current[0] != key:
-                    self._drop(native_hash)
-                    self._generation += 1
-                    current = (key, self._generation, source)
-                    self._confirmed[native_hash] = current
-                    self._hash_by_key[key] = native_hash
-                # A different writer can settle a local hit without moving bytes.
-                # Keep the existing provenance for that resident generation.
-                if current[2] == source:
-                    members.append((native_hash, current[1]))
-            if not members:
-                return
-            batch = (source, tuple(sorted(members)))
-            if batch not in self._batches:
-                self._batches[batch] = None
-                self._batch_entries += len(members)
-            self._batches.move_to_end(batch)
+                self._drop(native_hash)
+                self._generation += 1
+                self._confirmed[native_hash] = (key, self._generation)
+                self._hash_by_key[key] = native_hash
+                members.append((native_hash, self._generation))
+            self._batches.append((source, tuple(sorted(members))))
+            self._batch_entries += len(members)
             while self._batch_entries > _MAX_HASHES:
-                (_, evicted), _ = self._batches.popitem(last=False)
+                _, evicted = self._batches.popleft()
                 self._batch_entries -= len(evicted)
+                for native_hash, generation in evicted:
+                    current = self._confirmed.get(native_hash)
+                    if current is not None and current[1] == generation:
+                        self._drop(native_hash)
 
     def snapshot(self) -> ResidencySnapshot:
         """Read one immutable view without touching the Guard's cache core."""
@@ -203,9 +201,7 @@ class GuardResidency:
                 rows.append(
                     ResidencyBatch(source.source_id, source.source_incarnation, hashes)
                 )
-        return ResidencySnapshot(
-            self.guard_incarnation, sequence, tuple(dict.fromkeys(rows))
-        )
+        return ResidencySnapshot(self.guard_incarnation, sequence, tuple(rows))
 
     def close(self) -> None:
         with self._lock:

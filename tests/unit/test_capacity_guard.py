@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import json
+from threading import Event
 
 import msgspec
 import pytest
@@ -23,6 +24,7 @@ from kvcr.backends.remote_ops import (
 )
 from kvcr.hints.hint_handler import _HintFetch, _IndependentHintHandler, _PendingHint
 from kvcr.hints.results import HintResult, HintStatus
+from kvcr.service import residency as residency_module
 from kvcr.service.guard import _FirstWriterGate, _JsonlInventorySink
 from kvcr.service.residency import (
     GuardResidency,
@@ -296,7 +298,7 @@ def test_source_restart_between_offer_and_pull_never_publishes(monkeypatch, tmp_
     assert not residency.snapshot().sources
 
 
-def test_settled_ack_omits_a_block_evicted_before_the_last_group(tmp_path):
+def test_local_hit_before_settlement_cannot_claim_fill_provenance(tmp_path):
     pair = _Pair()
     guard = pair.target
     _producer(guard, _key(1), _key(2))
@@ -313,8 +315,54 @@ def test_settled_ack_omits_a_block_evicted_before_the_last_group(tmp_path):
     )
     handler = _IndependentHintHandler(core)
     ok = OpEntryResult(OpEntryStatus.SUCCESS)
+    pending.filled_residencies.update(
+        (key, core._block_record_map[key].local_dram) for key in (_key(1), _key(2))
+    )
     handler._complete(_HintFetch(pending, {1: _key(1)}), {_key(1): ok})
+    local_hit = _PendingHint(
+        HintResult("hit", "kv.prefetch", HintStatus.ACCEPTED, failures={}),
+        1,
+        None,
+        residency_source=ResidencySource("second", "second-owner"),
+    )
+    handler._complete(_HintFetch(local_hit, {1: _key(1)}), {_key(1): ok})
+    assert not residency.snapshot().sources
     _invalidate(guard, 1)
     handler._complete(_HintFetch(pending, {2: _key(2)}), {_key(2): ok})
-    assert acks == [(2,)]
+    assert acks == [(1,), (2,)]
+    assert [(row.source_id, row.hashes) for row in residency.snapshot().sources] == [
+        (source.source_id, (2,)),
+    ]
+
+
+def test_snapshot_batch_eviction_bounds_both_indexes(monkeypatch):
+    monkeypatch.setattr(residency_module, "_MAX_HASHES", 2)
+    source = ResidencySource("worker", "owner")
+    residency = GuardResidency("guard", {}, compatibility_digest=_DIGEST)
+    residency.confirm(source, ((1, _key(1)), (2, _key(2))))
+    residency.remove((_key(2),))
+    residency.confirm(source, ((2, _key(2)),))
+    assert set(residency._confirmed) == {2}
+    assert set(residency._hash_by_key) == {_key(2)}
     assert [row.hashes for row in residency.snapshot().sources] == [(2,)]
+
+
+def test_snapshot_publisher_resumes_after_transient_write_failure(
+    monkeypatch, tmp_path
+):
+    residency = GuardResidency("guard", {}, compatibility_digest=_DIGEST)
+    write = residency_module._write_residency_snapshot
+    recovered = Event()
+
+    def flaky_write(snapshot, path):
+        if snapshot.sequence == 2:
+            raise OSError("transient write failure")
+        write(snapshot, path)
+        if snapshot.sequence > 2:
+            recovered.set()
+
+    monkeypatch.setattr(residency_module, "_write_residency_snapshot", flaky_write)
+    path = tmp_path / "cut.json"
+    with _publish_residency(residency, path):
+        assert recovered.wait(5)
+    assert json.loads(path.read_text())["sequence"] >= 3

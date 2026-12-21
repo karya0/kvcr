@@ -825,6 +825,9 @@ class _KVCRCore:
                     incarnation=hint_fetch.hint.source_incarnation
                     if hint_fetch
                     else None,
+                    filled_residencies=hint_fetch.hint.filled_residencies
+                    if hint_fetch and hint_fetch.hint.residency_source is not None
+                    else None,
                 )
                 if source_endpoint is not None
                 else None
