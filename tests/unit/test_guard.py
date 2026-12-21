@@ -777,32 +777,38 @@ def test_inventory_sink_open_failure_is_logged_not_raised(tmp_path, caplog) -> N
     assert any("cannot open" in message for message in caplog.messages)
 
 
-def test_unavailable_inventory_writer_cannot_stall_the_caller(
-    monkeypatch, tmp_path, caplog
+@pytest.mark.parametrize("in_flight", [False, True], ids=["open", "write"])
+def test_stalled_inventory_writer_does_not_block_publish_or_close(
+    monkeypatch, tmp_path, caplog, in_flight
 ) -> None:
     caplog.set_level(logging.WARNING, logger="kvcr.service.guard")
-    release = threading.Event()
-    real_open = os.open
+    entered, release = threading.Event(), threading.Event()
     path = tmp_path / "inventory.jsonl"
 
-    def blocking_open(file, *args, **kwargs):
-        # The writer opens the sink with os.open; stall only that call.
-        if file == str(path):
-            release.wait(10)
-        return real_open(file, *args, **kwargs)
+    def stall():
+        entered.set()
+        release.wait(10)
 
-    monkeypatch.setattr(os, "open", blocking_open)
+    if in_flight:
+        render = guard_module._JsonlInventorySink._line
+
+        def stalled_line(sink, event):
+            stall()
+            return render(sink, event)
+
+        monkeypatch.setattr(guard_module._JsonlInventorySink, "_line", stalled_line)
+    else:
+        open_file = os.open
+
+        def stalled_open(file, *args, **kwargs):
+            if file == str(path):
+                stall()
+            return open_file(file, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", stalled_open)
     monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 4)
     sink = guard_module._JsonlInventorySink(str(path), 0)
-    callers: list[int] = []
-    caller_records = []
-
-    class _CallerLogs(logging.Handler):
-        def emit(self, record):
-            if record.thread in callers:
-                caller_records.append(record)
-
-    handler = _CallerLogs()
+    key = BlockKey(b"\x01")
     core = SimpleNamespace(
         _state_lock=threading.RLock(),
         _inventory_sink_callback=sink,
@@ -812,62 +818,39 @@ def test_unavailable_inventory_writer_cannot_stall_the_caller(
     )
 
     def publish_under_lock():
-        callers.append(threading.get_ident())
         with core._state_lock:
             for _ in range(10):
                 assert _KVCRCore._publish_inventory(
-                    core, (BlockKey(b"\x01"),), CacheTier.LOCAL_G2, removed=False
+                    core, (key,), CacheTier.LOCAL_G2, removed=False
                 )
 
-    publisher = threading.Thread(target=publish_under_lock)
-    guard_module.logger.addHandler(handler)
     try:
-        publisher.start()
-        # The writer is stalled in open(); the lock holder must still finish.
-        publisher.join(timeout=10)
-    finally:
-        guard_module.logger.removeHandler(handler)
-    assert not publisher.is_alive()
-    assert core._state_lock.acquire(blocking=False)
-    core._state_lock.release()
-    assert sink.dropped == 6
-    assert caller_records == []
-    release.set()
-    _wait_until(lambda: any("queue full" in m for m in caplog.messages))
-    sink.close()
-    assert sink.lost_at_close == 0
-    assert len(path.read_text().splitlines()) == 4
-
-
-def test_inventory_sink_counts_the_in_flight_event_as_lost(tmp_path) -> None:
-    entered = threading.Event()
-    dequeued = threading.Event()
-    release = threading.Event()
-    sink = guard_module._JsonlInventorySink(str(tmp_path / "inventory.jsonl"), 0)
-    real_get = sink._queue.get
-
-    def stalled_get(*args, **kwargs):
-        entered.set()
-        item = real_get(*args, **kwargs)
-        dequeued.set()
-        # No timeout: only the test releases the writer, which holds the
-        # event between dequeue and handling, where a qsize() sample misses it.
-        release.wait()
-        return item
-
-    sink._queue.get = stalled_get
-    event = InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False)
-    try:
+        if in_flight:
+            sink(InventoryEvent((key,), CacheTier.LOCAL_G2, False))
         assert entered.wait(10)
-        sink(event)
-        assert dequeued.wait(10)
-        sink(event)
-        sink.close()
-        assert sink.lost_at_close == 2
+        publisher = threading.Thread(target=publish_under_lock)
+        publisher.start()
+        publisher.join(timeout=5)
+        assert not publisher.is_alive()
+        assert sink.dropped == 6
+        assert not any(
+            record.thread == publisher.ident and record.name == guard_module.__name__
+            for record in caplog.records
+        )
+        if in_flight:
+            sink.close()
+            assert sink.lost_at_close == 5
+        else:
+            release.set()
+            sink.close()
+            assert sink.lost_at_close == 0
     finally:
         release.set()
+        sink._stop.set()
         sink._thread.join(timeout=10)
     assert not sink._thread.is_alive()
+    assert any("queue full" in message for message in caplog.messages)
+    assert len(path.read_text().splitlines()) == 4 + in_flight
 
 
 def test_inventory_sink_suppressed_drop_report_is_logged_at_next_emit(

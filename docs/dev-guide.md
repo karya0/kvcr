@@ -259,8 +259,7 @@ Known limitations (not handled):
 - End-to-end preconditions: set `--startup-timeout-seconds` above the NIXL registration time of the pools, and set `--control-advertise-host` so peers get a reachable `tcp://` address instead of the request's route.
 - Readers bypass the first-writer gate: the Guard does not check a peer fetching from it, and no digest is compared; only the reader's own per-group size check applies (`_IndependentHintHandler.submit`).
 - A restarted Guard comes back empty and unconfigured, and nothing tells the registrar.
-- Test coverage: the capacity-only mode is unit-tested with a mocked core or a pre-set first-writer gate, so the hand-off of the control channel from the Guard actor to a real core's progress thread is untested; `tests/e2e/dram_guard_proof.py` covers claim-and-promote only.
-- `tests/e2e/dram_guard_proof.py` row 3 sleeps 2 s after the move outcome and reads the last residency sample once, so a successful move whose zero residency shows later fails rows 3 and 4 (a false negative of the proof, not of the Guard). It also imports `datetime.UTC`, which needs Python 3.11; the package floor is 3.10.
+- Unit tests use a mocked core or a pre-set first-writer gate. The hand-off from the Guard actor to a real core's progress thread needs an end-to-end test.
 
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 

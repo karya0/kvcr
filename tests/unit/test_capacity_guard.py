@@ -5,9 +5,8 @@
 import json
 import logging
 import os
-import sys
+import threading
 import time
-from pathlib import Path
 from unittest.mock import Mock
 
 import msgspec
@@ -149,7 +148,8 @@ def _read(guard):
 
 
 def test_l1_first_write_configures_and_is_the_cores_first_read(capacity):
-    _deliver(capacity, _request())
+    late = _request("tcp://w2:1", layouts=[("", 32)])
+    _deliver(capacity, _request(), late)
     assert capacity._failure is None and capacity._serving
     assert capacity._configured.pool_layouts == _LAYOUT
     assert capacity._recovery._compatibility_digest == _DIGEST
@@ -184,15 +184,6 @@ def test_l2_mismatched_writer_is_dropped_and_the_guard_lives(capacity, late):
     other._gate = _FirstWriterGate(_Channel())
     other._gate._channel.incoming.append(late)
     assert not other._gate.take_first_writer(other._layout_fits)
-
-
-def test_l3_two_first_writes_have_one_winner(capacity):
-    first = _request("tcp://w1:1")
-    second = _request("tcp://w2:1", layouts=[("", 32)])
-    _deliver(capacity, first, second)
-    assert capacity._configured.pool_layouts == _LAYOUT
-    capacity.mock_core.start.assert_called_once_with()
-    assert _read(capacity) == [first]
 
 
 def test_l4_pre_init_messages_are_dropped(capacity):
@@ -237,8 +228,10 @@ def test_gate_drops_are_counted_and_warned_once_per_interval(capacity, caplog):
     _deliver(capacity, _request())
     _read(capacity)
     wrong = _request("tcp://w2:1", digest="model-b")
-    capacity.channel.incoming.extend([wrong, wrong, wrong])
+    # A wrong digest pins the refusal even if the same peer corrects it later.
+    capacity.channel.incoming.extend([wrong, wrong, _request("tcp://w2:1")])
     assert _read(capacity) == []
+    assert capacity._failure is None
     gate = capacity._gate
     assert gate.dropped == {
         "before_first_writer": 2,
@@ -255,18 +248,6 @@ def test_gate_drops_are_counted_and_warned_once_per_interval(capacity, caplog):
     assert _read(capacity) == []
     assert caplog.text.count("reason=refused_peer") == 2
     assert "(3 dropped for this reason so far)" in caplog.text
-
-
-def test_d1_wrong_digest_is_refused_once_and_the_guard_lives(capacity):
-    _deliver(capacity, _request())
-    _read(capacity)
-    wrong = _request("tcp://w2:1", digest="model-b")
-    capacity.channel.incoming.append(wrong)
-    assert _read(capacity) == []
-    # Refusal is remembered for the peer, even if it later sends the right one.
-    capacity.channel.incoming.append(_request("tcp://w2:1"))
-    assert _read(capacity) == []
-    assert capacity._failure is None
 
 
 def test_d2_restarted_peer_revalidates_and_checked_peers_pass(capacity):
@@ -364,85 +345,43 @@ def test_prefetch_copies_to_the_guard_unless_the_digest_differs(
     assert pair.source.kvcr.query((_KEY,)) == [hit]
 
 
-@pytest.mark.parametrize("adapter_less", [True, False], ids=["no-adapter", "adapter"])
-def test_completed_prefetch_emits_a_completion_ack_line(
-    guard_pair, tmp_path, adapter_less
-):
+@pytest.mark.parametrize("adapter", [None, _PrefixAdapter()], ids=["guard", "adapter"])
+def test_capacity_guard_emits_native_residency_deltas(guard_pair, tmp_path, adapter):
+    """Check the ACK and eviction the Dynamo registrar uses."""
     pair = guard_pair
-    if adapter_less:
-        # A Guard core has no key adapter: the hint's hash is the one indexed.
-        # (A target adapter that disagrees with the hint rejects the copy.)
-        pair.target.kvcr._core._key_adapter = None
+    guard = pair.target.kvcr
+    core = guard._core
+    core._key_adapter = adapter
     _set_digest(pair, _DIGEST)
-    path = tmp_path / "inventory.jsonl"
-    sink = _JsonlInventorySink(str(path), 0)
-    pair.target.kvcr._core._hint_ack_sink = sink.ack
-    pair.source.agent.state = "DONE"
-    hint = _independent(
-        "action", pair.target.control.endpoint, (123, 999), "kv.prefetch"
-    )
-    pair.source.kvcr.submit_hint(_envelope(hint))
-    pair.until(lambda: pair.target_reports)
-    _idle(pair)
-    sink.close()
-    assert [json.loads(line) for line in path.read_text().splitlines()] == [
-        {
-            "guard_index": 0,
-            "kind": "hint_completed",
-            "action_type": "kv.prefetch",
-            "action_id": "action",
-            "message_id": "m1",
-            # 999 never resolved at the source, so it never reached the Guard.
-            "block_hashes": [123],
-        }
-    ]
-
-
-def test_capacity_guard_emits_native_residency_deltas(guard_pair, tmp_path):
-    """Export settled native hashes for the residency-only Dynamo spike."""
-    pair = guard_pair
-    source, target = pair.source, pair.target
-    core = target.kvcr._core
-    core._key_adapter = None
-    _set_digest(pair, _DIGEST)
-    source.kvcr.submit_hint(
-        _envelope(_HintAction("free", "kv.invalidate", "1.0", {"block_hashes": [123]}))
-    )
+    _seed_guard_source(pair)
     keys = tuple(BlockKey(h.to_bytes(8, "big") + b"group-0") for h in (1001, 1002))
-    for index, key in enumerate(keys):
-        source.deposit(key, index)
-    source.agent.state = "DONE"
     path = tmp_path / "inventory.jsonl"
     sink = _JsonlInventorySink(str(path), 0)
     core._hint_ack_sink = sink.ack
     core._inventory_sink_callback = sink
     try:
-        source.kvcr.submit_hint(
-            _envelope(
-                _independent(
-                    "copy", target.control.endpoint, (1001, 1002, 999), "kv.prefetch"
-                )
-            )
-        )
-        pair.until(lambda: pair.target_reports)
-        _idle(pair)
+        _copy_guard_prefix(pair)
         assert pair.target_reports[-1].status is HintStatus.COMPLETED
         hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
-        assert target.kvcr.query(keys) == [hit, hit]
+        assert guard.query(keys) == [hit, hit]
 
-        target.kvcr.submit_hint(
-            _envelope(
-                _HintAction("remove", "kv.invalidate", "1.0", {"block_hashes": [1002]})
-            )
-        )
-        assert target.kvcr.query(keys) == [hit, (QueryStatus.MISS, None)]
+        _evict_guard_suffix(pair)
+        assert guard.query(keys) == [hit, (QueryStatus.MISS, None)]
     finally:
         sink.close()
 
     events = [json.loads(line) for line in path.read_text().splitlines()]
     acks = [event for event in events if event.get("kind") == "hint_completed"]
-    assert len(acks) == 1 and acks[0]["action_id"] == "copy"
-    added = sorted(acks[0]["block_hashes"])
+    assert acks == [
+        {
+            "guard_index": 0,
+            "kind": "hint_completed",
+            "action_type": "kv.prefetch",
+            "action_id": "copy",
+            "message_id": "m1",
+            "block_hashes": [1001, 1002],  # 999 did not resolve at the source.
+        }
+    ]
     # Keep the local key mapping from the Guard's stores because its final
     # removal can arrive without a hash once the last block record is gone.
     native_by_key = {
@@ -454,23 +393,13 @@ def test_capacity_guard_emits_native_residency_deltas(guard_pair, tmp_path):
     evictions = [event for event in events if event.get("removed")]
     assert len(evictions) == 1 and evictions[0]["block_hashes"] is None
     removed = [native_by_key[key] for key in evictions[0]["keys"]]
-    assert (added, removed) == ([1001, 1002], [1002])
-    if output := os.getenv("GAAS_RESIDENCY_OUTPUT"):
-        Path(output).write_text(json.dumps({"added": added, "removed": removed}))
+    assert removed == [1002]
 
 
-def _bound_residency(
-    pair, guard_incarnation="31", source_id="worker-owner", source_incarnation="7"
-):
+def _bound_residency(pair):
     peer = pair.source.kvcr._core._remote_fw_dram._dangling_ops
-    residency = GuardResidency(
-        guard_incarnation,
-        {
-            (pair.source.control.endpoint, peer.incarnation): ResidencySource(
-                source_id, source_incarnation
-            )
-        },
-    )
+    sender = (pair.source.control.endpoint, peer.incarnation)
+    residency = GuardResidency("31", {sender: ResidencySource("worker-owner", "7")})
     pair.target.kvcr._core._guard_residency = residency
     pair.target.kvcr._core._key_adapter = None
     _set_digest(pair, _DIGEST)
@@ -742,32 +671,6 @@ def test_guard_residency_fences_source_restart(
     assert not residency.snapshot().sources
 
 
-@pytest.mark.skipif(
-    os.getenv("GAAS_LIVE_GUARD") != "1", reason="live subprocess fixture"
-)
-def test_live_residency_snapshots(guard_pair):
-    pair = guard_pair
-    residency = _bound_residency(
-        pair,
-        os.environ["GAAS_GUARD_INCARNATION"],
-        os.environ["GAAS_SOURCE_ID"],
-        os.environ["GAAS_SOURCE_INCARNATION"],
-    )
-    _seed_guard_source(pair)
-    for command in sys.stdin:
-        command = command.strip()
-        if command == "stop":
-            break
-        if command == "copy":
-            _copy_guard_prefix(pair)
-        elif command == "remove":
-            _evict_guard_suffix(pair)
-        else:
-            assert command == "snapshot"
-        payload = msgspec.json.encode(residency.snapshot()).decode()
-        print(f"GUARD_SNAPSHOT {payload}", flush=True)
-
-
 def test_digestless_writer_is_checked_by_layout_only(capacity, caplog):
     caplog.set_level("INFO", logger="kvcr.service.guard")
     _deliver(capacity, _request())
@@ -784,31 +687,8 @@ def test_digestless_writer_is_checked_by_layout_only(capacity, caplog):
     assert (gate.pool_layouts, gate.compatibility_digest) == (_LAYOUT, None)
 
 
-def _settle(index, groups, outcomes):
-    """Settle one request, one group per (hash, key); ``index`` is the core's map."""
-    core = Mock()
-    core._block_hash_map = index
-    acks = []
-    core._hint_ack_sink = lambda receipt, hashes: acks.append(hashes)
-    receipt = HintResult(
-        action_id="a",
-        action_type="kv.prefetch",
-        status=HintStatus.ACCEPTED,
-        failures={},
-    )
-    pending = _PendingHint(receipt, len(groups), None)
-    handler = _IndependentHintHandler(core)
-    for (block_hash, key), outcome in zip(groups, outcomes, strict=True):
-        handler._complete(
-            _HintFetch(pending, {block_hash: BlockKey(key)}),
-            {BlockKey(key): outcome},
-        )
-    return acks, pending
-
-
 _OK = OpEntryResult(OpEntryStatus.SUCCESS)
 _FAILED = OpEntryResult(OpEntryStatus.FAILED)
-_GROUPS = [(1, b"k1"), (2, b"k2")]
 
 
 @pytest.mark.parametrize(
@@ -827,13 +707,24 @@ _GROUPS = [(1, b"k1"), (2, b"k2")]
     ],
     ids=["evicted", "partial-failure", "none-held", "hash-reused", "ambiguous"],
 )
-def test_ack_lists_only_blocks_this_request_still_holds(index, outcomes, acked):
-    index = {
+def test_settle_checks_hash_identity_and_residency_readability(index, outcomes, acked):
+    core = Mock(_state_lock=threading.RLock())
+    core._block_hash_map = {
         h: (set(map(BlockKey, e)) if isinstance(e, set) else BlockKey(e))
         for h, e in index.items()
     }
-    acks, pending = _settle(index, _GROUPS, outcomes)
-    assert acks == acked
+    # An indexed key may have no readable DRAM copy. Only k2 is readable here.
+    core._local_dram._pools._source_state.index = {BlockKey(b"k2"): object()}
+    source = ResidencySource("worker", "1")
+    receipt = HintResult("a", "kv.prefetch", HintStatus.ACCEPTED, failures={})
+    pending = _PendingHint(receipt, 2, None, residency_source=source)
+    handler = _IndependentHintHandler(core)
+    for h, outcome in enumerate(outcomes, 1):
+        key = BlockKey(f"k{h}".encode())
+        handler._complete(_HintFetch(pending, {h: key}), {key: outcome})
+    assert [call.args[1] for call in core._hint_ack_sink.call_args_list] == acked
+    confirmed = ((2, BlockKey(b"k2")),) if acked == [(2,)] else ()
+    core._guard_residency.confirm.assert_called_once_with(source, confirmed)
     failed = {2: "operation_failed"} if outcomes[1] is _FAILED else None
     assert (pending.receipt.failures or None) == failed
 

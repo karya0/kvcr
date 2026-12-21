@@ -426,35 +426,25 @@ class _IndependentHintHandler(_HintHandler):
         pending.remaining -= 1
         if pending.remaining:
             return
-        if pending.residency_source is not None:
-            core = self._core
+        core = self._core
+        ack = core._hint_ack_sink
+        if ack is not None or pending.residency_source is not None:
+            # Exclude evictions, reused hashes and ambiguous hashes at settle.
+            # Residency additionally requires a readable DRAM copy.
             with core._state_lock:
                 index = core._block_hash_map
-                readable = core._local_dram._pools._source_state.index
-                core._guard_residency.confirm(
-                    pending.residency_source,
-                    tuple(
-                        (h, key)
-                        for h, key in pending.completed
-                        if index.get(h) == key and readable.get(key)
-                    ),
+                held = tuple(
+                    (h, key) for h, key in pending.completed if index.get(h) == key
                 )
-        ack = self._core._hint_ack_sink
-        if ack is not None:
-            # A Dynamo-side registrar publishes what landed here; partial
-            # successes count, so this runs whatever the final status. Blocks
-            # evicted between landing and this settle are not advertised, even when
-            # another key has since taken the same hash (an ambiguous hash, mapped
-            # to a set of keys, is not advertised either).
-            index = self._core._block_hash_map
-            held = tuple(
-                block_hash
-                for block_hash, key in pending.completed
-                if index.get(block_hash) == key
-            )
-            if held:
-                ack(receipt, held)
-        self._core._hints_dispatcher.report(
+                if pending.residency_source is not None:
+                    readable = core._local_dram._pools._source_state.index
+                    core._guard_residency.confirm(
+                        pending.residency_source,
+                        tuple((h, key) for h, key in held if readable.get(key)),
+                    )
+            if ack is not None and held:
+                ack(receipt, tuple(h for h, _ in held))
+        core._hints_dispatcher.report(
             msgspec.structs.replace(
                 receipt,
                 status=HintStatus.FAILED if failures else HintStatus.COMPLETED,

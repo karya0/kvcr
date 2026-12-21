@@ -89,28 +89,12 @@ class _HintAck(NamedTuple):
 
 
 class _JsonlInventorySink:
-    """Append each inventory event as one JSON line (keys and bytes hashes as hex).
+    """Append inventory changes and hint ACKs for the Dynamo registrar.
 
-    The Guard inventory transport (registrar feed): a capacity-only Guard
-    reports stored and removed blocks and hint_completed acks to the Dynamo
-    dram_guard registrar through this file. It is not a complete inventory:
-    events and acks that do not fit the queue are counted and dropped; blocks
-    adopted from a recovery journal are not reported (adoption writes no
-    stored event); and nothing is emitted on hand-back or close. Events are
-    also lost on a sink open or write failure (`failed`). An open failure is
-    logged once; write failures are logged again on a 10 s rate limit shared
-    with the drop reports. The registrar treats each ack's block_hashes as
-    stored inventory (it does not read `kind`). Enqueue takes `_pending_lock`
-    briefly and never waits on the queue (a full queue drops); a daemon
-    thread owns the file, so a FIFO without a reader or a stalled filesystem
-    cannot stall the Guard.
-
-    One writer per sink path: Guards that share a path each open it themselves,
-    so the service refuses a FIFO (lines can interleave once they exceed
-    PIPE_BUF); a regular file takes one appended line per write.
-    The writer drains the queue at close; ``lost_at_close`` counts only
-    events still unwritten (queued or in flight) when the one-second join
-    ends; an in-flight event may still be written afterwards.
+    The Guard never waits for writer I/O. A full queue drops events, and
+    `failed` counts open or write failures per event. Recovery adoption and
+    hand-back do not emit events. The writer drains at close within a one-second
+    join. `lost_at_close` includes queued and in-flight events at that point.
     """
 
     def __init__(self, path: str, guard_index: int) -> None:
@@ -184,47 +168,44 @@ class _JsonlInventorySink:
         ):
             self._reported_dropped = dropped
 
-    def _run(self) -> None:
-        file = None
+    @staticmethod
+    def _open_fd(path: str, flags: int) -> int:
+        # A FIFO substituted after startup must neither block nor accept writes.
+        fd = os.open(path, flags | os.O_NONBLOCK)
         try:
-            try:
-                # O_NONBLOCK so a FIFO created after startup cannot block the open;
-                # it is refused below (the flag is harmless on a regular file).
-                fd = os.open(
-                    self._path,
-                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK,
-                    0o666,
-                )
-                try:
-                    if stat.S_ISFIFO(os.fstat(fd).st_mode):
-                        raise OSError(errno.EINVAL, "a FIFO sink is not supported")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                file = os.fdopen(fd, "a", encoding="utf-8")
-            except OSError as error:
-                self._log(
-                    "KVCR Guard inventory sink cannot open %s: %s", self._path, error
-                )
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "a FIFO sink is not supported")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _run(self) -> None:
+        try:
+            file = open(self._path, "a", encoding="utf-8", opener=self._open_fd)
+        except OSError as error:
+            self._log("KVCR Guard inventory sink cannot open %s: %s", self._path, error)
+            file = None
+        try:
             while True:
                 try:
                     event = self._queue.get(timeout=0.1)
                 except queue.Empty:
-                    self._report_drops()
+                    event = None
+                self._report_drops()
+                if event is None:
                     if self._stop.is_set():
                         return
                     continue
                 try:
-                    self._report_drops()
                     if file is None:
                         self.failed += 1
-                        continue
-                    try:
+                    else:
                         file.write(self._line(event) + "\n")
                         file.flush()
-                    except Exception as error:  # noqa: BLE001 - keep draining
-                        self.failed += 1
-                        self._log("KVCR Guard inventory sink write failed: %s", error)
+                except Exception as error:  # noqa: BLE001 - keep draining
+                    self.failed += 1
+                    self._log("KVCR Guard inventory sink write failed: %s", error)
                 finally:
                     with self._pending_lock:
                         self._pending -= 1
@@ -368,19 +349,12 @@ def _with_g3(
 
 
 class _FirstWriterGate:
-    """Control channel of a capacity-only Guard, checking kv.prefetch/kv.move
-    requests (_KeysToFetch) only.
+    """Pin layout and digest on the first admissible write request.
 
-    The first request with a sender endpoint and incarnation whose pool
-    layouts (and compatibility digest, if any) the Guard can hold fixes both.
-    Later requests are checked once per (endpoint, incarnation) peer; a peer
-    that has not been checked and sends no layout is dropped without being
-    remembered, so it can still pass once it does. Before the first writer
-    every other message is dropped; after it they pass untouched. Each drop
-    is counted in ``dropped`` by reason and logged at most once per reason
-    every 10 s. One reader at a time: the Guard actor until the first writer,
-    then the core's progress thread. Residency export with a configured
-    digest checks the binding, digest and layout on every request.
+    The Guard actor reads until the first writer, then hands the channel
+    and accepted requests to the core progress thread. Later peers are
+    checked once per (endpoint, incarnation), except that strict residency
+    checks sender binding, digest and layout on every request.
     """
 
     def __init__(
@@ -391,7 +365,7 @@ class _FirstWriterGate:
         self._initialized = False
         self._held: list[tuple[bytes, float]] = []
         self._peers: OrderedDict[tuple[str | None, str | None], bool] = OrderedDict()
-        self.pool_layouts: list[tuple[str, int]] | None = None
+        self.pool_layouts: PoolBlockLayouts | None = None
         self.compatibility_digest: str | None = None
         # Dropped messages by reason; one reader at a time, so no lock.
         self.dropped: dict[str, int] = {}
@@ -423,46 +397,10 @@ class _FirstWriterGate:
     def close(self) -> None:
         self._channel.close()
 
-    def take_first_writer(self, fits: Callable[[list[tuple[str, int]]], bool]) -> bool:
+    def take_first_writer(self, fits: Callable[[PoolBlockLayouts], bool]) -> bool:
         """Read before any core exists; True once a first writer is held."""
-        for message, received_at in self._channel.recv():
-            if self.pool_layouts is not None:
-                if self._admit(message):
-                    self._held.append((message, received_at))
-                continue
-            request = self._request(message)
-            if request is None:
-                self._drop("before_first_writer", None)
-                continue
-            peer = (request.sender_control_endpoint, request.sender_incarnation)
-            if not request.pool_layouts:
-                self._drop("no_layout", peer)
-                continue
-            # Like the core's hint handler, drop requests without a sender
-            # endpoint or incarnation before they can pin the layout or digest.
-            if not request.sender_control_endpoint or not request.sender_incarnation:
-                self._drop("invalid_sender", peer)
-                continue
-            if not self._admit_residency(request, peer):
-                continue
-            layouts = [(str(name), int(size)) for name, size in request.pool_layouts]
-            if not fits(layouts):
-                self._drop("unusable_layout", peer, f"layouts={layouts}")
-                continue
-            self.pool_layouts = layouts
-            self.compatibility_digest = request.compatibility_digest
-            self._remember(request, True)
-            self._log_digest_skipped(request)
-            self._held.append((message, received_at))
+        self._held.extend(m for m in self._channel.recv() if self._admit(m[0], fits))
         return self.pool_layouts is not None
-
-    def _log_digest_skipped(self, request: _KeysToFetch) -> None:
-        # Called once per peer: the outcome is remembered.
-        if request.compatibility_digest is None or self.compatibility_digest is None:
-            logger.info(
-                "KVCR capacity Guard checked peer %s by layout only (no digest)",
-                (request.sender_control_endpoint, request.sender_incarnation),
-            )
 
     @staticmethod
     def _request(message: bytes) -> _KeysToFetch | None:
@@ -474,31 +412,57 @@ class _FirstWriterGate:
             return None
         return payload if isinstance(payload, _KeysToFetch) else None
 
-    def _admit(self, message: bytes) -> bool:
+    def _admit(
+        self, message: bytes, fits: Callable[[PoolBlockLayouts], bool] | None = None
+    ) -> bool:
+        first = fits is not None and self.pool_layouts is None
         request = self._request(message)
         if request is None:
-            return True  # not a _KeysToFetch (or malformed: the core decides)
+            if first:
+                self._drop("before_first_writer", None)
+            return not first
         peer = (request.sender_control_endpoint, request.sender_incarnation)
-        if not self._admit_residency(request, peer):
-            return False
-        strict_digest = (
-            self._residency is not None
-            and self._residency.compatibility_digest is not None
-        )
-        if strict_digest and request.pool_layouts != self.pool_layouts:
-            self._drop("incompatible_layout", peer)
-            return False
-        known = self._peers.get(peer)
-        if known is not None:
-            if not known:
-                self._drop("refused_peer", peer)
-            return known
-        if request.pool_layouts is None:
-            self._drop("no_layout", peer)
-            return False
-        layouts = [(name, size) for name, size in request.pool_layouts]
-        # vLLM passes no digest outside claim mode: a digest is compared only
-        # when both sides have one; the layout always is.
+        layouts, digest = request.pool_layouts, request.compatibility_digest
+        if first:
+            if not layouts:
+                self._drop("no_layout", peer)
+                return False
+            if not all(peer):
+                self._drop("invalid_sender", peer)
+                return False
+        residency = self._residency
+        required_digest = None
+        if residency is not None:
+            endpoint, incarnation = peer
+            if (
+                not endpoint
+                or not incarnation
+                or residency.source(endpoint, incarnation) is None
+            ):
+                self._drop("unbound_residency_source", peer)
+                return False
+            required_digest = residency.compatibility_digest
+            if required_digest is not None and digest != required_digest:
+                self._drop("incompatible_digest", peer)
+                return False
+        if first:
+            assert fits is not None and layouts is not None
+            if not fits(layouts):
+                self._drop("unusable_layout", peer, f"layouts={layouts}")
+                return False
+            self.pool_layouts, self.compatibility_digest = layouts, digest
+        else:
+            if required_digest is not None and layouts != self.pool_layouts:
+                self._drop("incompatible_layout", peer)
+                return False
+            known = self._peers.get(peer)
+            if known is not None:
+                if not known:
+                    self._drop("refused_peer", peer)
+                return known
+            if layouts is None:
+                self._drop("no_layout", peer)
+                return False
         if layouts != self.pool_layouts:
             self._drop(
                 "incompatible_layout",
@@ -507,44 +471,27 @@ class _FirstWriterGate:
             )
             compatible = False
         elif (
-            request.compatibility_digest is not None
+            digest is not None
             and self.compatibility_digest is not None
-            and request.compatibility_digest != self.compatibility_digest
+            and digest != self.compatibility_digest
         ):
             self._drop(
                 "incompatible_digest",
                 peer,
-                f"digest={request.compatibility_digest!r} "
-                f"expected={self.compatibility_digest!r}",
+                f"digest={digest!r} expected={self.compatibility_digest!r}",
             )
             compatible = False
         else:
-            self._log_digest_skipped(request)
+            if digest is None or self.compatibility_digest is None:
+                logger.info(
+                    "KVCR capacity Guard checked peer %s by layout only (no digest)",
+                    peer,
+                )
             compatible = True
-        self._remember(request, compatible)
+        self._peers[peer] = compatible
+        if len(self._peers) > _GATE_PEERS_MAX:
+            self._peers.popitem(last=False)
         return compatible
-
-    def _admit_residency(
-        self, request: _KeysToFetch, peer: tuple[str | None, str | None]
-    ) -> bool:
-        residency = self._residency
-        if residency is None:
-            return True
-        endpoint, incarnation = peer
-        if (
-            not endpoint
-            or not incarnation
-            or residency.source(endpoint, incarnation) is None
-        ):
-            self._drop("unbound_residency_source", peer)
-            return False
-        if (
-            residency.compatibility_digest is not None
-            and request.compatibility_digest != residency.compatibility_digest
-        ):
-            self._drop("incompatible_digest", peer)
-            return False
-        return True
 
     def _drop(
         self, reason: str, peer: tuple[str | None, str | None] | None, detail: str = ""
@@ -565,12 +512,6 @@ class _FirstWriterGate:
             f"{detail} " if detail else "",
             count,
         )
-
-    def _remember(self, request: _KeysToFetch, compatible: bool) -> None:
-        peer = (request.sender_control_endpoint, request.sender_incarnation)
-        self._peers[peer] = compatible
-        if len(self._peers) > _GATE_PEERS_MAX:
-            self._peers.popitem(last=False)
 
 
 class _RecoveryState:
