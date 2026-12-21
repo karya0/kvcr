@@ -76,7 +76,6 @@ class _FetchHintHandler(_HintHandler):
             hint.block_hashes,
             request_id,
             evict_on_finish=hint.ACTION_TYPE == "kv.evict_on_fetch",
-            source_incarnation=hint.source_incarnation,
         )
         rejected = request_id is not None and not admitted
         self._dispatcher.report(
@@ -92,17 +91,15 @@ class _FetchHintHandler(_HintHandler):
         if (
             admitted
             and hint.ACTION_TYPE == "kv.fetch"
-            and hint.source_incarnation is not None
             and logger.isEnabledFor(logging.DEBUG)
         ):
             logger.debug(
                 "KVCR_EVENT remote_hint_admitted request_id=%s message_id=%s "
-                "action_id=%s source=%s source_incarnation=%s block_hashes=%s",
+                "action_id=%s source=%s block_hashes=%s",
                 request_id,
                 message_id,
                 hint.action_id,
                 hint.source_endpoint,
-                hint.source_incarnation,
                 json.dumps(sorted(hint.block_hashes), separators=(",", ":")),
             )
 

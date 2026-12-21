@@ -80,7 +80,6 @@ class _RequestHint:
     source: str | None
     block_hashes: frozenset[int]
     submitted_at: float | None
-    source_incarnation: str | None = None
     evict_on_finish: bool = False
     failed: bool = False
     missing_keys: frozenset[BlockKey] = frozenset()
@@ -175,16 +174,12 @@ class _RemoteFWDram:
         request_id: str | None,
         *,
         evict_on_finish: bool = False,
-        source_incarnation: str | None = None,
     ) -> bool:
         """Return whether the advice was stored for this request."""
         kvcr = self._kvcr
         if request_id is not None:
             previous = self._request_hints.get(request_id)
-            if previous is not None and (
-                previous.source != src
-                or previous.source_incarnation != source_incarnation
-            ):
+            if previous is not None and previous.source != src:
                 self._request_hints[request_id] = replace(previous, failed=True)
                 if previous.trace is not None:
                     previous.trace.mark(
@@ -212,7 +207,6 @@ class _RemoteFWDram:
             self._request_hints[request_id] = _RequestHint(
                 source=src,
                 block_hashes=block_hashes,
-                source_incarnation=source_incarnation,
                 evict_on_finish=evict_on_finish,
                 submitted_at=(
                     previous.submitted_at
@@ -342,9 +336,7 @@ class _RemoteFWDram:
             g2_only=named_source is not None,
             handed_off=named_source.handed_off if named_source is not None else None,
             expected_source_incarnation=(
-                named_source.incarnation
-                if named_source is not None
-                else current_hint.source_incarnation
+                named_source.incarnation if named_source is not None else None
             ),
             unserved=unserved,
             key_layout=(
@@ -800,7 +792,7 @@ class _RemoteFWDram:
             isinstance(payload, _StartWrite)
             and self._options.compatibility_digest is not None
         ):
-            # Capacity-only Guards check the layout and configured domain.
+            # Guard offers and configured pulls carry the compatibility terms.
             payload.pool_layouts = [tuple(layout) for layout in kvcr.pool_layouts]
             payload.compatibility_digest = self._options.compatibility_digest
         includes_metadata = (
@@ -1060,14 +1052,20 @@ class _RemoteFWDram:
                 progress, payload, op_handle, Reason.SOURCE_RESTARTED.value
             )
             return
-        if residency is not None and (
-            payload.compatibility_digest != residency.compatibility_digest
-            or payload.pool_layouts != self._kvcr.pool_layouts
-        ):
-            self._refuse_start_write(
-                progress, payload, op_handle, Reason.LAYOUT_MISMATCH.value
+        if residency is not None or payload.compatibility_digest is not None:
+            digest = (
+                residency.compatibility_digest
+                if residency is not None
+                else self._options.compatibility_digest
             )
-            return
+            if (
+                payload.compatibility_digest != digest
+                or payload.pool_layouts != self._kvcr.pool_layouts
+            ):
+                self._refuse_start_write(
+                    progress, payload, op_handle, Reason.LAYOUT_MISMATCH.value
+                )
+                return
         # Duplicate requests above must not terminate an already submitted write.
         # Refuse expiry before claiming sources or handing a move to the owner.
         if progress._stop_requested or self._kvcr._clock() >= deadline:

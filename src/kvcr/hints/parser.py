@@ -128,12 +128,7 @@ def _parse_payload(
     if peer is None:
         return hint_factory(action_id, hashes, no_retain)
     if peer == "source":
-        incarnation = payload.get("source_incarnation")
-        if incarnation is not None and (
-            not isinstance(incarnation, str) or not incarnation
-        ):
-            raise ValueError("source_incarnation must be a non-empty string")
-        return hint_factory(action_id, endpoint, hashes, no_retain, incarnation)
+        return hint_factory(action_id, endpoint, hashes, no_retain)
     if no_retain is not None:
         raise ValueError("no_retain is not supported by this hint")
     return hint_factory(action_id, endpoint, hashes)

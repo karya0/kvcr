@@ -113,16 +113,16 @@ def _invalidate(peer, *hashes):
 
 
 @pytest.mark.parametrize(
-    "incarnation,digest,reason",
+    "restart,digest,reason",
     [
-        (None, _DIGEST, None),
-        ("old", _DIGEST, Reason.SOURCE_RESTARTED),
-        (None, None, Reason.LAYOUT_MISMATCH),
-        (None, "other", Reason.LAYOUT_MISMATCH),
+        (False, _DIGEST, None),
+        (True, _DIGEST, None),
+        (False, None, Reason.LAYOUT_MISMATCH),
+        (False, "other", Reason.LAYOUT_MISMATCH),
     ],
 )
 def test_guard_publishes_and_serves_confirmed_bytes(
-    monkeypatch, incarnation, digest, reason
+    monkeypatch, restart, digest, reason
 ):
     pair = _Pair()
     worker, guard = pair.source, pair.target
@@ -140,11 +140,22 @@ def test_guard_publishes_and_serves_confirmed_bytes(
     remote._options = msgspec.structs.replace(
         remote._options, compatibility_digest=digest
     )
-    advice = _router_hint(guard.control.endpoint, (1,))
-    advice.actions[0].payload["source_incarnation"] = (
-        incarnation or snapshot.guard_incarnation
-    )
-    worker.kvcr.submit_hint(advice, "read")
+    endpoint = guard.control.endpoint
+    quotes = []
+    if restart:
+        remote._dangling_ops.sources[endpoint] = snapshot.guard_incarnation
+        guard_peer = guard.kvcr._core._remote_fw_dram._dangling_ops
+        send = remote._send_control
+
+        def record_quote(progress, endpoint, message):
+            if isinstance(message, _StartWrite):
+                if not quotes:
+                    guard_peer.incarnation = "replacement"
+                quotes.append(message.source_incarnation)
+            return send(progress, endpoint, message)
+
+        monkeypatch.setattr(remote, "_send_control", record_quote)
+    worker.kvcr.submit_hint(_router_hint(endpoint, (1,)), "read")
     guard.agent.state = "DONE"
     op = worker.kvcr.deliver({_key(1): [worker.ref(1)]}, request_id="read")
     pair.until(lambda: op in worker.results)
@@ -152,8 +163,47 @@ def test_guard_publishes_and_serves_confirmed_bytes(
     assert result.success == (reason is None)
     if reason is None:
         assert worker.primary.raw[16:] == b"a" * 16
+        if restart:
+            assert quotes == [snapshot.guard_incarnation, "replacement"]
     else:
         assert result.reason == reason and not guard.agent.xfers
+
+
+@pytest.mark.parametrize(
+    "digest,layout,success",
+    [
+        (None, _LAYOUT, False),
+        ("other", _LAYOUT, False),
+        (_DIGEST, [("other", 16)], False),
+        (_DIGEST, _LAYOUT, True),
+    ],
+)
+def test_configured_pull_checks_ordinary_worker_at_hint_endpoint(
+    digest, layout, success
+):
+    pair = _Pair()
+    consumer, replacement = pair.source, pair.target
+    key = _key(1)
+    _producer(consumer)
+    _producer(replacement, key)
+    core = replacement.kvcr._core
+    remote = core._remote_fw_dram
+    remote._options = msgspec.structs.replace(
+        remote._options, compatibility_digest=digest
+    )
+    core.pool_layouts = layout
+    prior_writes = len(replacement.agent.xfers)
+
+    consumer.kvcr.submit_hint(_router_hint(replacement.control.endpoint, (1,)), "read")
+    op = consumer.kvcr.deliver({key: [consumer.ref(1)]}, request_id="read")
+    pair.until(lambda: op in consumer.results)
+    result = consumer.results[op][key]
+    assert result.success == success
+    if success:
+        assert consumer.primary.raw[16:] == b"a" * 16
+    else:
+        assert result.reason == Reason.LAYOUT_MISMATCH
+        assert len(replacement.agent.xfers) == prior_writes
 
 
 def test_gate_checks_sender_digest_and_layout_on_every_offer():

@@ -48,7 +48,6 @@ class _KVFetchHint(_Hint):
     source_endpoint: str
     block_hashes: frozenset[int]
     no_retain: bool | None = None
-    source_incarnation: str | None = None
 
 
 class _KVEvictOnFetchHint(_KVFetchHint):

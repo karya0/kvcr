@@ -492,7 +492,8 @@ class _TargetPullOp(_RemoteOp):
                 )
                 if (
                     not self.local_fill
-                    and self.expected_source_incarnation
+                    and self.request_id is not None
+                    and self.source_incarnation is not None
                     and completed_keys
                 ):
                     logger.debug(

@@ -113,20 +113,12 @@ def test_fetch_hint_without_managed_dram(monkeypatch, no_retain, expected):
 
 @pytest.mark.parametrize("one_envelope", [True, False], ids=["envelope", "calls"])
 @pytest.mark.parametrize(
-    ("endpoint", "incarnation", "conflicts"),
-    [
-        ("tcp://a:1", "first", False),
-        ("tcp://a:1", "replacement", True),
-        ("tcp://b:1", "first", True),
-    ],
+    ("endpoint", "conflicts"), [("tcp://a:1", False), ("tcp://b:1", True)]
 )
-def test_second_fetch_for_a_request(
-    monkeypatch, one_envelope, endpoint, incarnation, conflicts
-):
+def test_second_fetch_for_a_request(monkeypatch, one_envelope, endpoint, conflicts):
     kvcr, results = _fetch_kvcr(monkeypatch)
     first, second = _fetch("a1", "tcp://a:1", [1]), _fetch("a2", endpoint, [2])
-    first.payload["source_incarnation"] = "first"
-    second.payload.update(source_incarnation=incarnation, no_retain=True)
+    second.payload["no_retain"] = True
     for hints in [(first, second)] if one_envelope else [(first,), (second,)]:
         kvcr.submit_hint(_envelope(*hints), "req")
     status = HintStatus.REJECTED if conflicts else HintStatus.ACCEPTED
