@@ -231,15 +231,17 @@ The five flags above are required in claim mode. A capacity-only Guard uses the 
 
 #### Capacity-only Guard
 
-With `--control-port` the service runs one Guard (`--guard-count 1`) without a worker claim. It binds `--control-host:--control-port` and requires `--control-advertise-host`, `--residency-config` and `--residency-copy-feed-path`. The Guard serves blocks copied or moved to it by `kv.prefetch` or `kv.move`. This mode has no lease, heartbeat, promotion or recovery.
+With `--control-port` the service runs one Guard (`--guard-count 1`) without a worker claim. It binds `--control-host:--control-port` and requires `--control-advertise-host`, `--compatibility-digest` and `--residency-copy-feed-path`. The Guard serves blocks copied or moved to it by `kv.prefetch` or `kv.move`. This mode has no lease, heartbeat, promotion or recovery.
 
-The trusted residency config provides a `compatibility_digest` and a `sources` array. Each source maps its control `endpoint` and physical `incarnation` to the router's `source_id` and `source_incarnation`. The first bound writer with the configured digest and a layout that fits the Guard's pools sets the layout. The Guard checks sender binding, digest and layout on every write offer. Reads must also match the digest and layout. Rejected offers are logged by reason and peer, at most once per reason every 10 seconds.
+The compatibility digest **must encode** the model, KV dtype, block layout, tokens per block, tensor parallelism (TP) and world size, and hash configuration (algorithm and seed). Peers with different parallelism must use different digests. A block ID and byte size can match across TP configurations while the bytes have a different shard layout. KVCR compares the operator-supplied digest for equality and relies on the operator to encode these settings.
 
-Set `KVCR_COMPATIBILITY_DIGEST` on workers using framework defaults for the remote backend. KVCR accepts the digest from the environment, the remote backend options or a service-pool claim. Nonempty values must agree exactly. A configured worker logs its live control endpoint and physical incarnation at startup. Source bindings load at Guard startup. A producer restart changes its incarnation and requires an updated config and Guard restart before it can write again.
+The first writer with a matching digest and a layout that fits the Guard's pools sets the layout. The Guard checks digest and layout on every write offer. Reads must also match the digest and layout. Rejected offers are logged by reason and peer, at most once per reason every 10 seconds.
 
-Use a private directory shared by the Guard and its colocated event producer. The Guard atomically replaces one JSON file at startup and every second. The cut contains `guard_endpoint`, `guard_incarnation`, `compatibility_digest`, `sequence` and `sources`. Each source row contains `source_id`, `source_incarnation`, `endpoint`, `incarnation`, `rank`, `vllm_group_count` and `complete_native_ids`. Decode native IDs as unsigned 64-bit integers. The Guard retains the most recent 16,384 live confirmations.
+Set `KVCR_COMPATIBILITY_DIGEST` on workers using framework defaults for the remote backend. KVCR accepts the digest from the environment, the remote backend options or a service-pool claim. Nonempty values must agree exactly. A configured worker logs its live control endpoint and physical incarnation at startup. A worker can offer new copies after it restarts. Each offer carries the worker incarnation so a pull cannot switch to a replacement process midway through the transfer.
 
-Set `rank` if the engine event rank differs from 0. Set `vllm_group_count` from the bound engine's resolved `KVCacheConfig.kv_cache_groups` count. The feed reports only confirmed matching group-zero keys in a verified single-group layout. KVCR resolves one key per native hash, so unknown and multi-group layouts produce no IDs. The event producer matches confirmed IDs to engine metadata for the bound source and rank before advertising them. It must withdraw IDs missing from later cuts and expire a stalled feed. Put `guard_incarnation` in `kv.fetch` hints as `source_incarnation` to fence reads against a replacement Guard.
+Use a private directory shared by the Guard and its colocated event producer. The Guard atomically replaces one JSON file at startup and every second. The file contains `guard_endpoint`, `guard_incarnation` and `complete_native_ids`. Decode native IDs as unsigned 64-bit integers. The Guard retains the most recent 16,384 live confirmations.
+
+Set `--vllm-group-count` from the compatible engines' resolved `KVCacheConfig.kv_cache_groups` count. The feed reports only confirmed matching group-zero keys in a verified single-group layout. KVCR resolves one key per native hash, so unknown and multi-group layouts produce no IDs. The event producer matches confirmed IDs to engine metadata in the same compatibility domain before advertising them. It must withdraw IDs missing from later snapshots and use the file's modification time to expire a stalled feed. Put `guard_incarnation` in `kv.fetch` hints as `source_incarnation` to fence reads against a replacement Guard.
 
 The Guard uses UCX with G3 disabled. The first request waits for NIXL registration of the Guard's pools before its fetch starts. Warm the Guard with a small request and set `--startup-timeout-seconds` above the pool registration time. During registration, `/ready` may return 503. A SIGTERM while the Guard thread is blocked can leave its pool file in place. Rejected offers yield no `HintResult`. A restarted Guard starts empty.
 
@@ -259,13 +261,13 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | `--pool-dir` | Writable directory holding the pool files |
 | `--guard-count` | Number of Guard-owned pool groups available by index |
 | `--pool-sizes-gb` | Comma-separated usable sizes of the ordered pools in every group |
-| `--compatibility-digest` | Exact digest every claimant must provide; required in claim mode, refused with `--control-port` |
+| `--compatibility-digest` | Required digest that must match each claimant or capacity Guard peer |
 | `--control-port` | Capacity-only Guard: serve this control port with no claimant (requires `--guard-count 1`) |
 | `--control-host` | Capacity-only Guard bind host; defaults to `0.0.0.0` |
 | `--control-advertise-host` | Host peers reach the capacity-only Guard at (e.g. the pod IP) |
 | `--heartbeat-timeout-ms` | Opt in to Guard promotion after a missed heartbeat; omitted means pidfd-only detection. Workers send heartbeats every 50 ms; minimum timeout is 1000 ms. |
 | `--startup-timeout-seconds` | Guard core startup budget; defaults to 60 s. Raise it for large pools, whose registration takes longer. |
-| `--residency-config` | Required in capacity mode. Trusted digest and source bindings JSON. |
+| `--vllm-group-count` | Optional in capacity mode. Set to the resolved vLLM KV cache group count. Only a count of 1 enables confirmed copy IDs. |
 | `--residency-copy-feed-path` | Required in capacity mode. Guard-local JSON feed of confirmed complete native IDs. |
 | `--log-level` | Service and Guard logging threshold; defaults to `$KVCR_LOG_LEVEL` or `INFO` |
 

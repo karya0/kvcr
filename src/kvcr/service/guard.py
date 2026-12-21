@@ -182,7 +182,7 @@ class _FirstWriterGate:
 
     The Guard actor reads until the first writer, then hands the channel
     and accepted requests to the core progress thread. Every write checks
-    sender binding, digest and layout.
+    sender address, incarnation, digest and layout.
     """
 
     def __init__(
@@ -236,8 +236,8 @@ class _FirstWriterGate:
             request.sender_incarnation,
         )
         layouts, digest = request.pool_layouts, request.compatibility_digest
-        if self._residency.source(endpoint, incarnation) is None:
-            return self._refuse("unbound_residency_source", peer)
+        if not endpoint or not incarnation:
+            return self._refuse("invalid_sender", peer)
         if digest != self._residency.compatibility_digest:
             return self._refuse("incompatible_digest", peer)
         if first:

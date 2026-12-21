@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from ..backends.local_dram_pools import _LocalDramResidency
     from ..backends.remote_ops import _KeysToFetch
     from ..runtime.core import _KVCRCore
-    from ..service.residency import ResidencySource
     from ..types import BlockKey, OpEntryResult, OpHandle
     from .dispatcher import HintDispatcher
 
@@ -152,7 +151,6 @@ class _PendingHint:
     handed_off: set[BlockKey] | None
     # Hashes this destination now holds, for the completion ack.
     completed: list[tuple[int, BlockKey]] = field(default_factory=list)
-    residency_source: ResidencySource | None = None
     source_incarnation: str | None = None
     filled_residencies: dict[BlockKey, _LocalDramResidency] = field(
         default_factory=dict
@@ -292,15 +290,10 @@ class _IndependentHintHandler(_HintHandler):
         groups = request.groups
         key_count = sum(len(group.keys) for group in groups)
         residency = core._guard_residency
-        binding = (
-            residency.source(source, request.sender_incarnation) if residency else None
-        )
         if core._local_dram is None:
             reason = "destination_has_no_managed_dram"
         elif not source or not request.sender_incarnation:
             reason = "invalid_request"
-        elif residency is not None and binding is None:
-            reason = "unbound_residency_source"
         elif (
             request.sender_incarnation == core._remote_fw_dram._dangling_ops.incarnation
         ):
@@ -335,8 +328,9 @@ class _IndependentHintHandler(_HintHandler):
             receipt,
             len(groups),
             set() if request.move else None,
-            residency_source=binding,
-            source_incarnation=request.sender_incarnation if binding else None,
+            source_incarnation=request.sender_incarnation
+            if residency is not None
+            else None,
         )
         # Move protection starts with each layout group's fetch. An inventory
         # callback that calls submit_hint() can still invalidate a key in a later group.
@@ -420,13 +414,12 @@ class _IndependentHintHandler(_HintHandler):
         if pending.remaining:
             return
         core = self._core
-        if pending.residency_source is not None:
+        if (residency := core._guard_residency) is not None:
             with core._state_lock:
                 index = core._block_hash_map
                 readable = core._local_dram._pools._source_state.index
                 # Count only this hint's actual, still-readable fills.
-                core._guard_residency.confirm(
-                    pending.residency_source,
+                residency.confirm(
                     tuple(
                         (h, key)
                         for h, key in pending.completed

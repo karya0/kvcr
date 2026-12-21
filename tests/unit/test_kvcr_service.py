@@ -1526,16 +1526,25 @@ def test_pool_size_list_preserves_order_and_floors_each_item_to_pages() -> None:
     assert parsed.pool_sizes_bytes == expected
 
 
-def test_capacity_cli_requires_confirmed_copy_feed() -> None:
+def test_capacity_cli_requires_digest_and_confirmed_copy_feed() -> None:
     args = (
         "--socket-path s --pool-dir d --guard-count 1 --pool-sizes-gb 1 "
-        "--control-port 7000 --control-advertise-host guard "
-        "--residency-config sources.json"
+        "--control-port 7000 --control-advertise-host guard"
     ).split()
-    with pytest.raises(SystemExit) as error:
-        _parse_args(args)
-    assert error.value.code == 2
-    parsed = _parse_args(args + ["--residency-copy-feed-path", "feed.json"])
+    digest = ["--compatibility-digest", "g"]
+    feed = ["--residency-copy-feed-path", "feed.json"]
+    for invalid in (
+        args + digest,
+        args + feed,
+        args + feed + digest + ["--vllm-group-count", "0"],
+    ):
+        with pytest.raises(SystemExit) as error:
+            _parse_args(invalid)
+        assert error.value.code == 2
+    assert _parse_args(args + digest + feed).vllm_group_count is None
+    parsed = _parse_args(args + digest + feed + ["--vllm-group-count", "1"])
+    assert parsed.compatibility_digest == "g"
+    assert parsed.vllm_group_count == 1
     assert parsed.residency_copy_feed_path == Path("feed.json")
 
 

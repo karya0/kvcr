@@ -823,7 +823,7 @@ class _KVCRCore:
                     if hint_fetch
                     else None,
                     filled_residencies=hint_fetch.hint.filled_residencies
-                    if hint_fetch and hint_fetch.hint.residency_source is not None
+                    if hint_fetch and self._guard_residency is not None
                     else None,
                 )
                 if source_endpoint is not None

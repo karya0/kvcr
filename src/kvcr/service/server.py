@@ -16,6 +16,7 @@ import stat
 import sys
 import threading
 import time
+import uuid
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from types import FrameType
@@ -56,7 +57,7 @@ from .protocol import (
     _Released,
     _TierConfig,
 )
-from .residency import GuardResidency, _load_residency, _publish_residency
+from .residency import GuardResidency, _publish_residency
 
 logger = logging.getLogger(__name__)
 
@@ -740,7 +741,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="pool_sizes_bytes",
         required=True,
     )
-    parser.add_argument("--compatibility-digest", help="claim-mode digest")
+    parser.add_argument("--compatibility-digest", required=True, help="peer digest")
     parser.add_argument("--control-port", type=int, help="serve without a claimant")
     parser.add_argument("--control-host", default="0.0.0.0")
     parser.add_argument("--control-advertise-host", help="capacity Guard peer address")
@@ -764,7 +765,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=int(_STARTUP_TIMEOUT_SECONDS),
         help="Guard core preparation and startup budget (default: %(default)s s)",
     )
-    parser.add_argument("--residency-config", type=Path, help="producer bindings")
+    parser.add_argument("--vllm-group-count", type=int, help="resolved KV cache groups")
     parser.add_argument(
         "--residency-copy-feed-path", type=Path, help="Guard-local confirmed-copy file"
     )
@@ -781,24 +782,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = parser.parse_args(argv)
     capacity_only = args.control_port is not None
-    if capacity_only == (args.compatibility_digest is not None):
-        parser.error("specify exactly one of --compatibility-digest or --control-port")
+    if not args.compatibility_digest:
+        parser.error("--compatibility-digest must be nonempty")
     if args.guard_count < 1 or (capacity_only and args.guard_count != 1):
         parser.error("require one Guard in capacity mode or at least one in claim mode")
     if capacity_only and not 1 <= args.control_port <= 65535:
         parser.error("--control-port must be between 1 and 65535")
-    residency_args = (
-        args.control_advertise_host,
-        args.residency_config,
-        args.residency_copy_feed_path,
-    )
+    residency_args = (args.control_advertise_host, args.residency_copy_feed_path)
     if capacity_only and not all(residency_args):
         parser.error(
-            "capacity mode requires --control-advertise-host, --residency-config "
-            "and --residency-copy-feed-path"
+            "capacity mode requires --control-advertise-host and "
+            "--residency-copy-feed-path"
         )
     if not capacity_only and any(arg is not None for arg in residency_args):
         parser.error("residency and --control-advertise-host require --control-port")
+    if args.vllm_group_count is not None and (
+        not capacity_only or args.vllm_group_count < 1
+    ):
+        parser.error("--vllm-group-count must be positive and requires --control-port")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):
@@ -832,8 +833,12 @@ def main() -> None:
     """Run the standalone KVCR service daemon."""
     args = _parse_args()
     residency = (
-        _load_residency(args.residency_config)
-        if args.residency_config is not None
+        GuardResidency(
+            uuid.uuid4().hex,
+            compatibility_digest=args.compatibility_digest,
+            vllm_group_count=args.vllm_group_count,
+        )
+        if args.control_port is not None
         else None
     )
     logging.basicConfig(level=args.log_level)
