@@ -871,6 +871,12 @@ class _RemoteFWDram:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, (_TargetMetadataAck, _LayoutProbeAck)):
             payload.source_control_endpoint = endpoint
+        if (
+            isinstance(payload, _StartWrite)
+            and self._options.compatibility_digest is not None
+        ):
+            payload.pool_layouts = [tuple(layout) for layout in kvcr.pool_layouts]
+            payload.compatibility_digest = self._options.compatibility_digest
         includes_metadata = (
             not isinstance(
                 payload,
@@ -1169,6 +1175,15 @@ class _RemoteFWDram:
             # once quoting us, instead of failing the request natively.
             self._refuse_start_write(
                 progress, payload, op_handle, Reason.SOURCE_RESTARTED.value
+            )
+            return
+        # A peer without a digest does not ask for the check.
+        if payload.compatibility_digest is not None and (
+            payload.compatibility_digest != self._options.compatibility_digest
+            or payload.pool_layouts != self._kvcr.pool_layouts
+        ):
+            self._refuse_start_write(
+                progress, payload, op_handle, Reason.LAYOUT_MISMATCH.value
             )
             return
         # Duplicate requests above must not terminate an already submitted write.

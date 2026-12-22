@@ -2420,6 +2420,44 @@ def pair():
     pair.until(pair.idle)
 
 
+@pytest.mark.parametrize(
+    "target_digest,source_digest,source_layout,success",
+    [
+        ("model-a", None, [("", 16)], False),
+        ("model-a", "other", [("", 16)], False),
+        ("model-a", "model-a", [("other", 16)], False),
+        ("model-a", "model-a", [("", 16)], True),
+        (None, "model-a", [("", 16)], True),
+    ],
+)
+def test_source_checks_digest_and_layout_of_a_configured_pull(
+    pair, target_digest, source_digest, source_layout, success
+):
+    source, target = pair.source, pair.target
+    key = BlockKey((1).to_bytes(8, "big"))
+    for peer, digest in ((source, source_digest), (target, target_digest)):
+        remote = peer.kvcr._core._remote_fw_dram
+        remote._options = msgspec.structs.replace(
+            remote._options, compatibility_digest=digest
+        )
+    source.deposit(key)
+    source.kvcr._core.pool_layouts = source_layout
+    writes = len(source.agent.xfers)
+    source.agent.state = "DONE"
+
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint, (1,)), "read")
+    handle = target.kvcr.deliver({key: [target.ref(1)]}, request_id="read")
+    pair.until(lambda: handle in target.results)
+
+    result = target.results[handle][key]
+    assert result.success is success
+    assert len(source.agent.xfers) - writes == success
+    if success:
+        assert target.primary.raw[16:] == b"a" * 16
+    else:
+        assert result.reason == "layout_mismatch"
+
+
 def test_expired_fetch_does_not_evict_another_cached_key(pair):
     """Expiry during the first allocation must prevent the next allocation."""
     target = pair.target
