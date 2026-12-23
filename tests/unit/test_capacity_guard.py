@@ -16,7 +16,6 @@ from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
     _HintAction,
-    _recovered_record,
     _router_hint,
     _use_nixl_agent,
     _wait_until,
@@ -228,15 +227,16 @@ def clock(monkeypatch):
 def _feed(path, group_count=1):
     core = Mock(_block_hash_map={})
     core._remote_fw_dram._dangling_ops.incarnation = "guard-process"
+    core._local_dram._pools._source_state = _SourceState()
     feed = _ResidencyFeed(path, group_count)
     feed.attach(core, "tcp://guard:1")
     return feed, core._block_hash_map
 
 
-def _record(block_hash):
-    record = _recovered_record(g2=[("", 0)])
-    record.block_hash = block_hash
-    return record
+def _store(feed, *keys):
+    for key in keys:
+        feed._block_hash_map[int.from_bytes(key[-12:-4], "big")] = key
+        feed._source_index[key] = key
 
 
 def _cut(feed, clock):
@@ -249,88 +249,62 @@ def test_feed_lists_a_block_only_while_its_hash_resolves_to_it(clock, tmp_path):
     feed, index = _feed(tmp_path / "feed.json")
     native_id = (1 << 64) - 1
     key, other = _key(native_id, prefix=b"a"), _key(native_id, prefix=b"b")
-    record = _record(native_id)
-
-    feed._observe(key, record)  # A cache hit records the hash before the index does.
-    assert _cut(feed, clock) == []
-    index[native_id] = key
-    feed._observe(key, record)
+    _store(feed, key, other)
     assert _cut(feed, clock) == [native_id]
-
     index[native_id] = {key, other}
-    feed._observe(other, _record(native_id))
     assert _cut(feed, clock) == []
-
     index[native_id] = key
-    feed._observe(key, record)
     assert _cut(feed, clock) == [native_id]
-    record.local_dram = None
-    feed._observe(key, record)  # A removal is reported before the index drops it.
-    assert index[native_id] == key
+    del index[native_id]
     assert _cut(feed, clock) == []
 
 
-def test_feed_omits_a_block_withdrawn_without_an_observer_call(clock, tmp_path):
-    feed, index = _feed(tmp_path / "feed.json")
-    state = _SourceState()
-    feed._source_index = state.index
-    for block_hash in (1, 2):
-        index[block_hash] = state.index[_key(block_hash)] = _key(block_hash)
-        feed._observe(_key(block_hash), _record(block_hash))
-    assert _cut(feed, clock) == [1, 2]
-
-    state.withdraw(_key(1))  # As a submitted invalidation does.
+def test_feed_omits_a_block_being_removed(clock, tmp_path):
+    feed, _ = _feed(tmp_path / "feed.json")
+    _store(feed, _key(1), _key(2))
+    del feed._source_index[_key(1)]  # As a submitted invalidation does.
     assert _cut(feed, clock) == [2]
-    state.index[_key(1)] = _key(1)  # A failed move republishes it, also silently.
-    assert _cut(feed, clock) == [1, 2]
-    index[1] = {_key(1), _key(1, prefix=b"b")}  # Shared before the observer hears.
-    assert _cut(feed, clock) == [2]
+    _store(feed, _key(1))  # A failed move republishes it.
+    assert sorted(_cut(feed, clock)) == [1, 2]
 
 
 def test_feed_omits_partial_blocks_and_hashes_that_are_not_the_keys(clock, tmp_path):
     feed, index = _feed(tmp_path / "feed.json")
-    partial = _record(1)
-    partial.local_dram.pending_labels = {""}
-    index.update({1: _key(1), 2: _key(3), b"4": _key(4)})
-    feed._observe(_key(1), partial)
-    feed._observe(_key(3), _record(2))
-    feed._observe(_key(4), _record(b"4"))
-    feed._observe(_key(5), _record(None))
+    _store(feed, _key(1), _key(3), _key(4))
+    feed._source_index[_key(1)] = None  # Not all pieces are stored.
+    index.update({2: index.pop(3), b"4": index.pop(4)})
     assert _cut(feed, clock) == []
 
 
-def test_feed_stays_empty_once_a_second_group_appears(clock, tmp_path):
+@pytest.mark.parametrize("shared", [False, True])
+def test_feed_stays_empty_once_a_second_group_appears(clock, tmp_path, shared):
     feed, index = _feed(tmp_path / "feed.json")
-    index.update({1: _key(1), 2: _key(2, group=1), 3: _key(3)})
-    feed._observe(_key(1), _record(1))
+    _store(feed, _key(1))
     assert _cut(feed, clock) == [1]
-    for block_hash in (2, 3):
-        feed._observe(index[block_hash], _record(block_hash))
-        assert _cut(feed, clock) == []
+    index[2] = {_key(2), _key(2, group=1)} if shared else _key(2, group=1)
+    assert _cut(feed, clock) == []
+    del index[2]
+    assert _cut(feed, clock) == []
 
-    feed, index = _feed(tmp_path / "groups.json", group_count=2)
-    index[1] = _key(1)
-    feed._observe(_key(1), _record(1))
+    feed, _ = _feed(tmp_path / "groups.json", group_count=2)
+    _store(feed, _key(1))
     assert _cut(feed, clock) == []
 
 
 def test_feed_keeps_the_newest_ids(clock, monkeypatch, caplog, tmp_path):
     monkeypatch.setattr(residency_module, "_MAX_IDS", 2)
-    feed, index = _feed(tmp_path / "feed.json")
-
-    def store(*block_hashes):
-        for block_hash in block_hashes:
-            index[block_hash] = _key(block_hash)
-            feed._observe(_key(block_hash), _record(block_hash))
+    feed, _ = _feed(tmp_path / "feed.json")
 
     def cap_warnings():
         return sum("lists only the newest" in message for message in caplog.messages)
 
-    store(1, 2)
+    _store(feed, _key(1), _key(2))
+    assert sorted(_cut(feed, clock)) == [1, 2]
     assert cap_warnings() == 0
-    store(3)
-    assert _cut(feed, clock) == [2, 3]
-    store(4, 5)
+    _store(feed, _key(3))
+    assert sorted(_cut(feed, clock)) == [2, 3]
+    _store(feed, _key(4))
+    assert sorted(_cut(feed, clock)) == [3, 4]
     assert cap_warnings() == 1
 
 
