@@ -306,7 +306,7 @@ With `--residency-copy-feed-path` and `--vllm-group-count`, the Guard tells a pr
 {"guard_endpoint": "tcp://10.0.0.5:7000", "guard_incarnation": "5f0c...", "complete_native_ids": [10944118617442981928]}
 ```
 
-`complete_native_ids` is the full list, in no particular order, not a change since the last file. Each ID is an unsigned 64-bit block hash. An ID is listed while the Guard holds all pieces of its block, has not started to remove it, and holds no other block with the same hash. The list holds at most 16,384 IDs; beyond that the Guard still serves the oldest blocks but no longer lists them, and logs one warning the first time this happens. Blocks that share a hash are not listed; after one is evicted, the other stays unlisted until it is stored again.
+`complete_native_ids` is the full list, in no particular order, not a change since the last file. Each ID is an unsigned 64-bit block hash. An ID is listed while the Guard holds all pieces of its block, has not started to remove it, and holds no other block with the same hash. The list holds at most 16,384 IDs; beyond that the Guard still serves the oldest blocks but no longer lists them, and logs one warning the first time this happens. Blocks that share a hash are not listed.
 
 Put the file in an existing directory that only the Guard and its reader use. The reader must:
 
