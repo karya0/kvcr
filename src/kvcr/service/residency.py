@@ -62,8 +62,6 @@ class _ResidencyFeed:
             if (
                 shared
                 or int.from_bytes(key[-12:-4], "big") != block_hash
-                # A block being removed leaves this index first.
-                or self._source_index.get(key) is None
             ):
                 continue
             if len(ids) == _MAX_IDS:
