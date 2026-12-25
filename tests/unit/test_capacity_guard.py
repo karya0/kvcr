@@ -4,7 +4,9 @@
 
 import ctypes
 import os
-from contextlib import closing
+import socket
+from contextlib import closing, contextmanager
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
@@ -84,7 +86,8 @@ class _GuardPeer:
 @pytest.fixture
 def holding():
     """A Guard that copied block 1, paired with a reader, and the Guard's feed."""
-    feed = _ResidencyFeed()
+    feed = _ResidencyFeed("127.0.0.1", free_port())
+    feed.bind()
     pair = _Pair()
     guard = pair.target = _GuardPeer(residency_feed=feed)
     writer, reader = pair.source, _Peer("reader")
@@ -187,31 +190,48 @@ def test_first_acceptable_offer_pins_the_layout(monkeypatch):
     assert [call.args[0].pool_layouts for call in received] == [_LAYOUT, [("", 8)]]
 
 
+def _service(directory, control_port, feed_port):
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    return _KVCRService(
+        directory / "service.sock",
+        directory,
+        guard_count=1,
+        pool_sizes_bytes=(page_size,),
+        compatibility_digest=_TEST_DIGEST,
+        journal_bytes=2 * page_size,
+        capacity_control=ZmqPeerControlChannel("127.0.0.1", control_port, "127.0.0.1"),
+        residency_feed=_ResidencyFeed("127.0.0.1", feed_port),
+    )
+
+
+@contextmanager
+def _subscriber(port):
+    with closing(zmq.Context.instance().socket(zmq.SUB)) as lists:
+        lists.linger = 0
+        lists.rcvhwm = 1
+        lists.rcvtimeo = 5000
+        lists.subscribe(b"")
+        lists.connect(f"tcp://127.0.0.1:{port}")
+        yield lists
+
+
+def _receive(lists):
+    [frame] = lists.recv_multipart()
+    return msgspec.msgpack.decode(frame)
+
+
 def test_service_hands_the_guard_channel_to_its_core(tmp_path):
     """The Guard reads the first offer and its core then uses the same socket."""
     page_size = os.sysconf("SC_PAGE_SIZE")
-    feed = _ResidencyFeed()
-    guard_port, worker_port = free_port(), free_port()
+    guard_port, feed_port, worker_port = free_port(), free_port(), free_port()
     worker_endpoint = f"tcp://127.0.0.1:{worker_port}"
     context = zmq.Context.instance()
     with (
         _use_nixl_agent(FakeNixlAgent()),
         closing(context.socket(zmq.PULL)) as replies,
         closing(context.socket(zmq.PUSH)) as offers,
-        closing(
-            _KVCRService(
-                tmp_path / "service.sock",
-                tmp_path,
-                guard_count=1,
-                pool_sizes_bytes=(page_size,),
-                compatibility_digest=_TEST_DIGEST,
-                journal_bytes=2 * page_size,
-                capacity_control=ZmqPeerControlChannel(
-                    "127.0.0.1", guard_port, "127.0.0.1"
-                ),
-                residency_feed=feed,
-            )
-        ) as service,
+        closing(_service(tmp_path, guard_port, feed_port)) as service,
+        _subscriber(feed_port) as lists,
     ):
         offers.linger = replies.linger = 0
         replies.setsockopt(zmq.RCVTIMEO, 5000)
@@ -230,13 +250,59 @@ def test_service_hands_the_guard_channel_to_its_core(tmp_path):
         core._independent_hint_handler.receive = received
         offers.send(_offer(layouts=[("", page_size)], endpoint=worker_endpoint))
         _wait_until(lambda: received.called, timeout=5)
-        assert feed._block_hash_map is core._block_hash_map
+        assert _receive(lists) == {
+            "guard_endpoint": request["sender_control_endpoint"],
+            "guard_incarnation": request["sender_incarnation"],
+            "complete_native_ids": [],
+        }
 
 
-def _feed():
+def test_restarted_guard_publishes_a_new_incarnation_on_the_same_port(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(residency_module, "_PUBLISH_SECONDS", 0.01)
+    control_port, feed_port = free_port(), free_port()
+    offer = {
+        "layouts": [("", os.sysconf("SC_PAGE_SIZE"))],
+        "endpoint": f"tcp://127.0.0.1:{free_port()}",
+    }
+    incarnations = set()
+    for _ in range(2):
+        context = zmq.Context()
+        monkeypatch.setattr(zmq.Context, "instance", lambda context=context: context)
+        with (
+            _use_nixl_agent(FakeNixlAgent()),
+            closing(_service(tmp_path, control_port, feed_port)),
+            _subscriber(feed_port) as lists,
+            closing(context.socket(zmq.PUSH)) as offers,
+        ):
+            offers.linger = 0
+            offers.connect(f"tcp://127.0.0.1:{control_port}")
+            offers.send(_offer(**offer, digest="other"))
+            assert not lists.poll(200)  # Silent until the Guard accepts an offer.
+            offers.send(_offer(**offer))
+            first = _receive(lists)
+            assert _receive(lists) == first  # Sent again, though nothing changed.
+            incarnations.add(first["guard_incarnation"])
+        context.term()  # Returns once every socket has released its port.
+    assert len(incarnations) == 2
+
+
+def test_service_does_not_start_if_the_feed_port_is_taken(tmp_path):
+    port = free_port()
+    with (
+        socket.create_server(("127.0.0.1", port)),
+        pytest.raises(zmq.ZMQError, match=f"in use.*{port}"),
+    ):
+        _service(tmp_path, free_port(), port)
+    assert not list(tmp_path.iterdir())
+
+
+def _feed(port=0):
     core = Mock(_block_hash_map={})
-    feed = _ResidencyFeed()
-    feed.attach(core)
+    core._remote_fw_dram._dangling_ops.incarnation = "guard-process"
+    feed = _ResidencyFeed("127.0.0.1", port)
+    feed.attach(core, "tcp://guard:1")
     return feed, core._block_hash_map
 
 
@@ -328,3 +394,51 @@ def test_feed_keeps_the_newest_ids(monkeypatch, caplog):
     assert feed.block_hashes() == [2, 3]
     store(4, 5)
     assert cap_warnings() == 1
+
+
+def test_feed_sends_its_list_as_one_message(monkeypatch):
+    monkeypatch.setattr(residency_module, "_PUBLISH_SECONDS", 0)
+    port, native_id = free_port(), (1 << 64) - 1
+    feed, index = _feed(port)
+    index[native_id] = _key(native_id)
+    feed._observe(_key(native_id), _record(native_id))
+    feed.bind()
+    with closing(feed), _subscriber(port) as lists:
+        _wait_until(lambda: feed.publish() or lists.poll(1), timeout=5)
+        assert _receive(lists) == {
+            "guard_endpoint": "tcp://guard:1",
+            "guard_incarnation": "guard-process",
+            "complete_native_ids": [native_id],
+        }
+
+
+def test_feed_sends_once_a_second_and_drops_a_failed_send(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        residency_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    feed, _ = _feed()
+    feed._socket = Mock()
+    feed._socket.send.side_effect = zmq.ZMQError
+    for clock.now, sends in ((0.0, 1), (0.9, 1), (1.0, 2), (2.0, 3)):
+        feed.publish()
+        assert feed._socket.send.call_count == sends
+
+
+def test_stalled_subscriber_does_not_block_or_grow_the_guard(monkeypatch):
+    monkeypatch.setattr(residency_module, "_PUBLISH_SECONDS", 0)
+    port, sends = free_port(), 200
+    feed, _ = _feed(port)
+    feed.block_hashes = lambda: [(1 << 64) - 1] * residency_module._MAX_IDS
+    feed.bind()
+    with closing(feed), _subscriber(port) as stalled:
+        _wait_until(lambda: feed.publish() or stalled.poll(1), timeout=5)
+        for _ in range(sends):
+            feed.publish()
+        with _subscriber(port) as live:
+            _wait_until(lambda: feed.publish() or live.poll(1), timeout=5)
+        received = 0
+        while stalled.poll(200):
+            stalled.recv()
+            received += 1
+        assert received < sends  # The rest were dropped, not kept for it.
