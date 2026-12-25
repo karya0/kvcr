@@ -460,6 +460,8 @@ class _Guard:
         self._recovery.prepare()
         if self._capacity_only:
             self._control.initialize()
+        if self._residency_feed is not None:
+            self._residency_feed.bind()
         self._thread.start()
 
     def claim(
@@ -977,7 +979,7 @@ class _Guard:
             if self._serving:
                 self._core.poll_completed()
                 if self._residency_feed is not None:
-                    self._residency_feed.write()
+                    self._residency_feed.publish()
             elif self._capacity_only:
                 self._poll_first_writer()
             else:
@@ -1191,6 +1193,7 @@ class _Guard:
         # Every close runs regardless; the first failure is the raised one.
         for give_back in (
             self._close_control,
+            self._close_residency_feed,
             self._recovery.close,
             self._pool_lease.close,
         ):
@@ -1218,6 +1221,10 @@ class _Guard:
         if self._control is not None:
             self._control.close()
             self._control = None
+
+    def _close_residency_feed(self) -> None:
+        if self._residency_feed is not None:
+            self._residency_feed.close()
 
     def reclaim_pool(self) -> None:
         if self._owner is None:
