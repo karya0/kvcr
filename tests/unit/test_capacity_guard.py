@@ -279,7 +279,10 @@ def test_restarted_guard_publishes_a_new_incarnation_on_the_same_port(
             offers.linger = 0
             offers.connect(f"tcp://127.0.0.1:{control_port}")
             offers.send(_offer(**offer, digest="other"))
-            assert not lists.poll(200)  # Silent until the Guard accepts an offer.
+            for _ in range(20):  # Others come and go while the Guard is silent.
+                with _subscriber(feed_port) as other:
+                    assert not other.poll(10)
+            assert not lists.poll(0)  # Silent until the Guard accepts an offer.
             offers.send(_offer(**offer))
             first = _receive(lists)
             assert _receive(lists) == first  # Sent again, though nothing changed.
