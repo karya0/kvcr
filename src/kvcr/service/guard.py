@@ -976,8 +976,6 @@ class _Guard:
                     self._orphans.remove(orphan)
             if self._serving:
                 self._core.poll_completed()
-                if self._residency_feed is not None:
-                    self._residency_feed.write()
             elif self._capacity_only:
                 self._poll_first_writer()
             else:
@@ -1012,7 +1010,7 @@ class _Guard:
             return
         self._prepare_core()
         if self._residency_feed is not None:
-            self._residency_feed.attach(self._core, self._control.endpoint)
+            self._residency_feed.attach(self._core)
         self._core.start()
         self._serving = True
         logger.info(

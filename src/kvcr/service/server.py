@@ -747,16 +747,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--control-advertise-host", help="host where peers reach a capacity-only Guard"
     )
-    parser.add_argument(
-        "--residency-copy-feed-path",
-        type=Path,
-        help="file in which a capacity-only Guard lists the vLLM blocks it holds",
-    )
-    parser.add_argument(
-        "--vllm-group-count",
-        type=int,
-        help="number of KV cache groups in the vLLM workers; the feed requires 1",
-    )
     parser.add_argument("--health-host", default="127.0.0.1")
     parser.add_argument(
         "--health-port", type=int, help="enable /live and /ready HTTP probes"
@@ -798,15 +788,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--control-port requires --guard-count 1")
         if not 1 <= args.control_port <= 65535:
             parser.error("--control-port must be between 1 and 65535")
-    if (args.residency_copy_feed_path is None) != (args.vllm_group_count is None):
-        parser.error(
-            "--residency-copy-feed-path and --vllm-group-count require each other"
-        )
-    if args.residency_copy_feed_path is not None:
-        if args.control_port is None:
-            parser.error("--residency-copy-feed-path requires --control-port")
-        if args.vllm_group_count != 1:
-            parser.error("--residency-copy-feed-path requires --vllm-group-count 1")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):
@@ -886,11 +867,6 @@ def main() -> None:
                             args.control_advertise_host,
                         )
                         if args.control_port is not None
-                        else None
-                    ),
-                    residency_feed=(
-                        _ResidencyFeed(args.residency_copy_feed_path)
-                        if args.residency_copy_feed_path is not None
                         else None
                     ),
                 )

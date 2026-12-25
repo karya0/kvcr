@@ -3,10 +3,8 @@
 """A capacity-only Guard: no claimant, layout pinned by the first writer."""
 
 import ctypes
-import json
 import os
 from contextlib import closing
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
@@ -83,17 +81,12 @@ class _GuardPeer:
         return ()
 
 
-def _listed(path):
-    return json.loads(path.read_bytes())["complete_native_ids"]
-
-
 @pytest.fixture
-def holding(monkeypatch, tmp_path):
+def holding():
     """A Guard that copied block 1, paired with a reader, and the Guard's feed."""
-    monkeypatch.setattr(residency_module, "_WRITE_SECONDS", 0)
-    path = tmp_path / "feed.json"
+    feed = _ResidencyFeed()
     pair = _Pair()
-    guard = pair.target = _GuardPeer(residency_feed=_ResidencyFeed(path))
+    guard = pair.target = _GuardPeer(residency_feed=feed)
     writer, reader = pair.source, _Peer("reader")
     for peer in (writer, reader):
         _set_digest(peer, _TEST_DIGEST)
@@ -112,7 +105,7 @@ def holding(monkeypatch, tmp_path):
         )
         pair.source = reader
         pair.offsets[0] = [0, 0]
-        yield pair, path
+        yield pair, feed
 
 
 def _read(reader):
@@ -126,14 +119,9 @@ def _remove(guard):
 
 
 def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
-    pair, path = holding
+    pair, feed = holding
     reader, guard = pair.source, pair.target
-    incarnation = guard.guard._core._remote_fw_dram._dangling_ops.incarnation
-    assert json.loads(path.read_bytes()) == {
-        "guard_endpoint": "tcp://guard:1",
-        "guard_incarnation": incarnation,
-        "complete_native_ids": [1],
-    }
+    assert feed.block_hashes() == [1]
 
     handle = _read(reader)
     pair.until(lambda: handle in reader.results)
@@ -141,26 +129,26 @@ def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
     assert reader.primary.raw[16:] == b"a" * 16
 
     _remove(guard)
-    pair.until(lambda: not _listed(path))
+    pair.until(lambda: not feed.block_hashes())
 
 
 def test_feed_omits_an_invalidated_block_that_a_pull_still_reads(holding):
-    pair, path = holding
+    pair, feed = holding
     reader, guard = pair.source, pair.target
     guard.agent.state = "PROC"  # The pull holds the block until its write is done.
     writes = len(guard.agent.xfers)
     handle = _read(reader)
     pair.until(lambda: len(guard.agent.xfers) > writes)
-    assert _listed(path) == [1]
+    assert feed.block_hashes() == [1]
 
     _remove(guard)
     pair.pump()
-    assert _listed(path) == []
+    assert feed.block_hashes() == []
 
     guard.agent.state = "DONE"
     pair.until(lambda: handle in reader.results)
     assert reader.results[handle][_KEY].success  # So the Guard still held it.
-    assert _listed(path) == []
+    assert feed.block_hashes() == []
 
 
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
@@ -202,7 +190,7 @@ def test_first_acceptable_offer_pins_the_layout(monkeypatch):
 def test_service_hands_the_guard_channel_to_its_core(tmp_path):
     """The Guard reads the first offer and its core then uses the same socket."""
     page_size = os.sysconf("SC_PAGE_SIZE")
-    path = tmp_path / "feed.json"
+    feed = _ResidencyFeed()
     guard_port, worker_port = free_port(), free_port()
     worker_endpoint = f"tcp://127.0.0.1:{worker_port}"
     context = zmq.Context.instance()
@@ -221,7 +209,7 @@ def test_service_hands_the_guard_channel_to_its_core(tmp_path):
                 capacity_control=ZmqPeerControlChannel(
                     "127.0.0.1", guard_port, "127.0.0.1"
                 ),
-                residency_feed=_ResidencyFeed(path),
+                residency_feed=feed,
             )
         ) as service,
     ):
@@ -242,29 +230,13 @@ def test_service_hands_the_guard_channel_to_its_core(tmp_path):
         core._independent_hint_handler.receive = received
         offers.send(_offer(layouts=[("", page_size)], endpoint=worker_endpoint))
         _wait_until(lambda: received.called, timeout=5)
-
-        _wait_until(path.exists, timeout=5)
-        cut = json.loads(path.read_bytes())
-        assert cut["guard_endpoint"] == request["sender_control_endpoint"]
-        assert cut["guard_incarnation"] == request["sender_incarnation"]
-        assert cut["complete_native_ids"] == []
+        assert feed._block_hash_map is core._block_hash_map
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    """The feed's clock; each `_cut` moves it to the next write."""
-    clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(
-        residency_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
-    )
-    return clock
-
-
-def _feed(path):
+def _feed():
     core = Mock(_block_hash_map={})
-    core._remote_fw_dram._dangling_ops.incarnation = "guard-process"
-    feed = _ResidencyFeed(path)
-    feed.attach(core, "tcp://guard:1")
+    feed = _ResidencyFeed()
+    feed.attach(core)
     return feed, core._block_hash_map
 
 
@@ -274,56 +246,50 @@ def _record(block_hash):
     return record
 
 
-def _cut(feed, clock):
-    clock.now += residency_module._WRITE_SECONDS
-    feed.write()
-    return _listed(feed._path)
-
-
-def test_feed_lists_a_block_only_while_its_hash_resolves_to_it(clock, tmp_path):
-    feed, index = _feed(tmp_path / "feed.json")
+def test_feed_lists_a_block_only_while_its_hash_resolves_to_it():
+    feed, index = _feed()
     native_id = (1 << 64) - 1
     key, other = _key(native_id, prefix=b"a"), _key(native_id, prefix=b"b")
     record = _record(native_id)
 
     feed._observe(key, record)  # A cache hit records the hash before the index does.
-    assert _cut(feed, clock) == []
+    assert feed.block_hashes() == []
     index[native_id] = key
     feed._observe(key, record)
-    assert _cut(feed, clock) == [native_id]
+    assert feed.block_hashes() == [native_id]
 
     index[native_id] = {key, other}
     feed._observe(other, _record(native_id))
-    assert _cut(feed, clock) == []
+    assert feed.block_hashes() == []
 
     index[native_id] = key
     feed._observe(key, record)
-    assert _cut(feed, clock) == [native_id]
+    assert feed.block_hashes() == [native_id]
     record.local_dram = None
     feed._observe(key, record)  # A removal is reported before the index drops it.
     assert index[native_id] == key
-    assert _cut(feed, clock) == []
+    assert feed.block_hashes() == []
 
 
-def test_feed_omits_a_block_withdrawn_without_an_observer_call(clock, tmp_path):
-    feed, index = _feed(tmp_path / "feed.json")
+def test_feed_omits_a_block_withdrawn_without_an_observer_call():
+    feed, index = _feed()
     state = _SourceState()
     feed._source_index = state.index
     for block_hash in (1, 2):
         index[block_hash] = state.index[_key(block_hash)] = _key(block_hash)
         feed._observe(_key(block_hash), _record(block_hash))
-    assert _cut(feed, clock) == [1, 2]
+    assert feed.block_hashes() == [1, 2]
 
     state.withdraw(_key(1))  # As a submitted invalidation does.
-    assert _cut(feed, clock) == [2]
+    assert feed.block_hashes() == [2]
     state.index[_key(1)] = _key(1)  # A failed move republishes it, also silently.
-    assert _cut(feed, clock) == [1, 2]
+    assert feed.block_hashes() == [1, 2]
     index[1] = {_key(1), _key(1, prefix=b"b")}  # Shared before the observer hears.
-    assert _cut(feed, clock) == [2]
+    assert feed.block_hashes() == [2]
 
 
-def test_feed_omits_partial_blocks_and_hashes_that_are_not_the_keys(clock, tmp_path):
-    feed, index = _feed(tmp_path / "feed.json")
+def test_feed_omits_partial_blocks_and_hashes_that_are_not_the_keys():
+    feed, index = _feed()
     partial = _record(1)
     partial.local_dram.pending_labels = {""}
     index.update({1: _key(1), 2: _key(3), b"4": _key(4)})
@@ -331,22 +297,22 @@ def test_feed_omits_partial_blocks_and_hashes_that_are_not_the_keys(clock, tmp_p
     feed._observe(_key(3), _record(2))
     feed._observe(_key(4), _record(b"4"))
     feed._observe(_key(5), _record(None))
-    assert _cut(feed, clock) == []
+    assert feed.block_hashes() == []
 
 
-def test_feed_stays_empty_once_a_second_group_appears(clock, tmp_path):
-    feed, index = _feed(tmp_path / "feed.json")
+def test_feed_stays_empty_once_a_second_group_appears():
+    feed, index = _feed()
     index.update({1: _key(1), 2: _key(2, group=1), 3: _key(3)})
     feed._observe(_key(1), _record(1))
-    assert _cut(feed, clock) == [1]
+    assert feed.block_hashes() == [1]
     for block_hash in (2, 3):
         feed._observe(index[block_hash], _record(block_hash))
-        assert _cut(feed, clock) == []
+        assert feed.block_hashes() == []
 
 
-def test_feed_keeps_the_newest_ids(clock, monkeypatch, caplog, tmp_path):
+def test_feed_keeps_the_newest_ids(monkeypatch, caplog):
     monkeypatch.setattr(residency_module, "_MAX_IDS", 2)
-    feed, index = _feed(tmp_path / "feed.json")
+    feed, index = _feed()
 
     def store(*block_hashes):
         for block_hash in block_hashes:
@@ -359,25 +325,6 @@ def test_feed_keeps_the_newest_ids(clock, monkeypatch, caplog, tmp_path):
     store(1, 2)
     assert cap_warnings() == 0
     store(3)
-    assert _cut(feed, clock) == [2, 3]
+    assert feed.block_hashes() == [2, 3]
     store(4, 5)
     assert cap_warnings() == 1
-
-
-def test_feed_is_a_heartbeat_that_survives_write_errors(clock, tmp_path):
-    with pytest.raises(ValueError, match="directory not found"):
-        _ResidencyFeed(tmp_path / "missing" / "feed.json")
-    path = tmp_path / "feed.json"
-    feed, _ = _feed(path)
-    assert _cut(feed, clock) == []
-    path.unlink()
-    feed.write()
-    assert not path.exists()  # Not due yet.
-    assert _cut(feed, clock) == []  # Written again, though nothing changed.
-
-    path.unlink()
-    path.mkdir()  # A directory cannot be replaced by a file.
-    clock.now += residency_module._WRITE_SECONDS
-    feed.write()
-    path.rmdir()
-    assert _cut(feed, clock) == []
