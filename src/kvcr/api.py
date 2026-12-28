@@ -5,9 +5,9 @@
 import contextlib
 import logging
 import os
+import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
 import msgspec
 
@@ -62,14 +62,8 @@ def _resolve_guard_endpoint(option: str | None) -> str | None:
     endpoint = os.environ.get("KVCR_GUARD_ENDPOINT", option)
     if option not in (None, endpoint):
         raise ValueError("conflicting KVCR Guard endpoints")
-    if endpoint is not None:
-        try:
-            url = urlsplit(endpoint)
-            valid = url.hostname and url.port and endpoint == f"tcp://{url.netloc}"
-        except ValueError:
-            valid = False
-        if not valid:
-            raise ValueError("KVCR Guard endpoint must be tcp://host:port")
+    if endpoint is not None and not re.fullmatch(r"tcp://[^\s/:@]+:\d+", endpoint):
+        raise ValueError("KVCR Guard endpoint must be tcp://host:port")
     return endpoint
 
 
