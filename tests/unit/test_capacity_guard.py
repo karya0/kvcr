@@ -137,6 +137,78 @@ def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
     pair.until(lambda: not feed._ids)
 
 
+@pytest.mark.parametrize(
+    "actions", [("kv.move",), ("kv.prefetch", "kv.move")], ids=["pull", "cached"]
+)
+def test_guard_announces_a_moved_block_before_it_acknowledges_it(
+    holding, monkeypatch, actions
+):
+    """A move to the Guard: "added" sent, then acknowledged, then "removed".
+
+    In the second case the move finds a copy under way, so the Guard asks the
+    Worker to drop its block instead of accepting a write.
+
+    Not proved: that a router gets "added" before "removed", as they reach it over
+    two connections with no common order. Nor anything about eviction: the Worker
+    moves the block because a hint says so, not because its pool is full.
+    """
+    pair, feed = holding
+    worker, guard = pair.source, pair.target
+    core = guard.guard._core
+    order = []
+
+    now = core._clock()
+    monkeypatch.setattr(core, "_clock", lambda: now)  # No pull ends by timing out.
+    send_ids, send_control, poll = feed._send, guard.control.send, core.poll_completed
+
+    def record_added(**ids):
+        send_ids(**ids)
+        if 2 in ids.get("added_native_ids", ()):
+            order.append("added")
+
+    def record_acknowledged(endpoint, raw):
+        if _decode_control_message(raw)["type"] in ("write_accepted", "invalidate"):
+            order.append("acknowledged")
+        return send_control(endpoint, raw)
+
+    def record_removed(event):
+        if event.removed:
+            order.append("removed")
+
+    def poll_with_a_fast_progress_thread():
+        # Of the orders that the two threads allow, take the worst: whatever this
+        # poll queued has left before the Guard's thread does anything else.
+        completed = poll()
+        if 2 in feed._ids:
+            _wait_until(lambda: "acknowledged" in order, timeout=5)
+        return completed
+
+    monkeypatch.setattr(feed, "_send", record_added)
+    monkeypatch.setattr(guard.control, "send", record_acknowledged)
+    monkeypatch.setattr(core, "poll_completed", poll_with_a_fast_progress_thread)
+
+    worker.deposit(_key(2))  # Its transfers stay pending from here on.
+    monkeypatch.setattr(worker.kvcr._core, "_inventory_sink_callback", record_removed)
+    writes = len(worker.agent.xfers)
+    for action in actions:
+        hint = _independent(action, "tcp://guard:1", [2], action)
+        worker.kvcr.submit_hint(_envelope(hint))
+    pending = core._independent_hint_handler._pending_operations
+    pair.until(
+        lambda: len(pending) == len(actions) and len(worker.agent.xfers) > writes
+    )
+    assert order == []  # The transfer is not done.
+
+    with monkeypatch.context() as held:
+        held.setattr(guard, "poll_completed", lambda: ())
+        worker.agent.state = "DONE"
+        pair.until(lambda: not core._progress._in_flight_ops)
+        assert order == []  # The Guard has the bytes, but has not stored the block.
+
+    pair.until(lambda: "removed" in order)
+    assert order == ["added", "acknowledged", "removed"]
+
+
 def test_feed_lists_an_invalidated_block_until_the_guard_drops_it(holding, monkeypatch):
     monkeypatch.setattr(residency_module, "_SIGN_OF_LIFE_SECONDS", 0.01)
     pair, feed = holding
