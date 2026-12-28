@@ -248,7 +248,7 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | Flag | Meaning |
 | --- | --- |
 | `--socket-path` | Unix socket the workers connect to |
-| `--pool-dir` | Writable directory holding the pool files |
+| `--pool-dir` | Writable directory holding the pool files. Use a tmpfs directory such as `/dev/shm/kvcr`. On a host with an RDMA NIC, registering pool files on a disk filesystem such as ext4 can fail with `ibv_reg_mr ... Bad address`, which stops the Guard. |
 | `--guard-count` | Number of Guard-owned pool groups available by index |
 | `--pool-sizes-gb` | Comma-separated usable sizes of the ordered pools in every group |
 | `--compatibility-digest` | Exact digest every claimant must provide |
