@@ -308,6 +308,8 @@ class _KVCRCore:
         self._capacity_pressure_pools: set[str] = set()
         self._closed = False
         self._outstanding_operations = 0
+        # Called on the owner thread before a move's source is told to drop its copies.
+        self._before_handoff: Callable[[], None] = lambda: None
         self._framework_pin_keys: dict[PinHandle, set[BlockKey]] = {}
         self._local_dram_sources_by_op: dict[
             _OpId, dict[BlockKey, _LocalDramResidency]

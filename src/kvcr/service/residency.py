@@ -59,6 +59,8 @@ class _ResidencyFeed:
         self._incarnation = core._remote_fw_dram._dangling_ops.incarnation
         self._block_hash_map = core._block_hash_map
         core._local_dram._pools.observe_residency(self._observe)
+        # Send "added" for a moved block before its source can report "removed".
+        core._before_handoff = self.publish
 
     def _observe(self, key: BlockKey, record: "_BlockRecord") -> None:
         # The offering worker's key adapter made this ID; it needs no conversion.

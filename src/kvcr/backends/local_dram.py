@@ -74,6 +74,7 @@ class _NamedSource:
         if not keys:
             return
         self.cached_keys.clear()
+        core._before_handoff()
         try:
             core._progress.submit(
                 _Invalidate(

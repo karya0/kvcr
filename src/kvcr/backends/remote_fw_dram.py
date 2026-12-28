@@ -657,6 +657,7 @@ class _RemoteFWDram:
                 accepted_keys = completed_keys
                 kvcr._complete(cast(OpHandle, op.op_id[1]), op.key_results())
             if op.move:
+                kvcr._before_handoff()
                 kvcr._progress.submit(
                     _WriteAccepted(
                         op_handle=op.op_id[1],
