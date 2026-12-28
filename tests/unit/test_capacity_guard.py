@@ -110,6 +110,7 @@ def holding():
         pair.until(full)
         pair.source = reader
         pair.offsets[0] = [0, 0]
+        pair.delivered.clear()  # The reader counts its transfers from 1 again.
         yield pair, feed
 
 
