@@ -146,6 +146,64 @@ def test_worker_resolves_compatibility_digest(
         assert backends.remote_fw_dram.compatibility_digest == option
 
 
+_GUARD_ENDPOINT = "tcp://guard:7000"
+
+
+@pytest.mark.parametrize(
+    "environment,option,expected",
+    [
+        (None, None, None),
+        (_GUARD_ENDPOINT, None, _GUARD_ENDPOINT),
+        (None, _GUARD_ENDPOINT, _GUARD_ENDPOINT),
+        (_GUARD_ENDPOINT, _GUARD_ENDPOINT, _GUARD_ENDPOINT),
+    ],
+)
+def test_worker_backend_gets_the_guard_endpoint(
+    monkeypatch, environment, option, expected
+):
+    monkeypatch.delenv("KVCR_GUARD_ENDPOINT", raising=False)
+    if environment is not None:
+        monkeypatch.setenv("KVCR_GUARD_ENDPOINT", environment)
+    runner = _new_kvcr(
+        FakeNixlAgent(),
+        FakePrimaryPinning(),
+        FakeBytesControl(),
+        remote_options=RemoteFWDramOptions(guard_endpoint=option),
+    )
+    assert runner._core._remote_fw_dram._options.guard_endpoint == expected
+
+
+@pytest.mark.parametrize(
+    "environment,option,error",
+    [
+        (None, "", "host:port"),
+        (None, "guard:7000", "host:port"),
+        (None, "http://guard:7000", "host:port"),
+        (None, "tcp://guard", "host:port"),
+        (None, "tcp://:7000", "host:port"),
+        (None, "tcp://guard:70000", "host:port"),
+        (None, "tcp://guard:7000/", "host:port"),
+        ("guard:7000", None, "host:port"),
+        (_GUARD_ENDPOINT, "tcp://other:7000", "conflicting"),
+    ],
+)
+def test_worker_rejects_a_bad_guard_endpoint(monkeypatch, environment, option, error):
+    monkeypatch.delenv("KVCR_GUARD_ENDPOINT", raising=False)
+    if environment is not None:
+        monkeypatch.setenv("KVCR_GUARD_ENDPOINT", environment)
+    new_core = Mock()
+    monkeypatch.setattr(kvcr_api, "_KVCRCore", new_core)
+    with pytest.raises(ValueError, match=error):
+        KVCR(
+            KVCRConfig("worker", [("", 16)]),
+            KVCRBindings(key_adapter=_PrefixAdapter()),
+            KVCRBackendConfigs(
+                remote_fw_dram=RemoteFWDramOptions(guard_endpoint=option)
+            ),
+        )
+    new_core.assert_not_called()
+
+
 def test_local_dram_observer_reports_only_stable_slot_changes() -> None:
     """Observers see only stable transitions: bytes READY in a slot, then gone."""
     block_size = 16

@@ -7,6 +7,7 @@ import logging
 import os
 from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -55,6 +56,21 @@ logger = logging.getLogger(__name__)
 # Startup failure is terminal for the process. Retain native resources until exit
 # because they may still own backends or access a service-owned mapping.
 _NONQUIESCENT_STARTUP_RESOURCES: list[tuple[_KVCRCore, KVCRPoolHold | None]] = []
+
+
+def _resolve_guard_endpoint(option: str | None) -> str | None:
+    endpoint = os.environ.get("KVCR_GUARD_ENDPOINT", option)
+    if option not in (None, endpoint):
+        raise ValueError("conflicting KVCR Guard endpoints")
+    if endpoint is not None:
+        try:
+            url = urlsplit(endpoint)
+            valid = url.hostname and url.port and endpoint == f"tcp://{url.netloc}"
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("KVCR Guard endpoint must be tcp://host:port")
+    return endpoint
 
 
 class KVCRBindings(msgspec.Struct, frozen=True):
@@ -112,14 +128,14 @@ class KVCR:
             raise ValueError("KVCR compatibility digest must not be blank")
         if len(digests) > 1:
             raise ValueError("conflicting KVCR compatibility digests")
-        digest = next(iter(digests), None)
-        if digest != remote.compatibility_digest:
-            backend_configs = msgspec.structs.replace(
-                backend_configs,
-                remote_fw_dram=msgspec.structs.replace(
-                    remote, compatibility_digest=digest
-                ),
-            )
+        backend_configs = msgspec.structs.replace(
+            backend_configs,
+            remote_fw_dram=msgspec.structs.replace(
+                remote,
+                compatibility_digest=next(iter(digests), None),
+                guard_endpoint=_resolve_guard_endpoint(remote.guard_endpoint),
+            ),
+        )
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None
         core: _KVCRCore | None = None
