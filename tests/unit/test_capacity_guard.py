@@ -229,6 +229,32 @@ def test_first_acceptable_offer_pins_the_layout(monkeypatch):
     assert [call.args[0].pool_layouts for call in received] == [_LAYOUT, [("", 8)]]
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"sender_control_endpoint": None},
+        {"sender_incarnation": None},
+        {"groups": ()},
+        {"groups": (_FetchGroup((), (), ("",), (8,)),)},
+        {"groups": (_FetchGroup((_KEY,), (1, 2), ("",), (8,)),)},
+        {"groups": (_FetchGroup((_KEY,), (-1,), ("",), (8,)),)},
+        {"groups": (_FetchGroup((_KEY, _KEY), (1, 2), ("",), (8,)),)},
+    ],
+)
+def test_invalid_offer_does_not_pin_its_layout(monkeypatch, invalid):
+    monkeypatch.setattr(guard_module, "_KVCRCore", Mock())
+    peer = _GuardPeer()
+    offer = msgspec.msgpack.decode(_offer(layouts=[("", 8)]), type=_KeysToFetch)
+    offer = msgspec.structs.replace(offer, **invalid)
+    peer.control.incoming.append(msgspec.msgpack.encode(offer))
+    peer.poll_completed()
+    assert peer.guard._configured is None and not peer.guard._serving
+
+    peer.control.incoming.append(_offer())
+    peer.poll_completed()
+    assert peer.guard._configured.pool_layouts == _LAYOUT
+
+
 def _service(directory, control_port, feed_port):
     page_size = os.sysconf("SC_PAGE_SIZE")
     return _KVCRService(

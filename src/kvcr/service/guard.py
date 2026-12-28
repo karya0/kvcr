@@ -1033,6 +1033,17 @@ class _Guard:
         try:
             if offer.compatibility_digest != self._recovery._compatibility_digest:
                 raise ValueError("compatibility digest does not match")
+            # The hint handler refuses the same offers, but only after the pin.
+            keys = [key for group in offer.groups for key in group.keys]
+            hashes = {h for group in offer.groups for h in group.block_hashes if h >= 0}
+            if (
+                not offer.sender_control_endpoint
+                or not offer.sender_incarnation
+                or not keys
+                or any(not 0 < len(g.keys) == len(g.block_hashes) for g in offer.groups)
+                or not len(keys) == len(set(keys)) == len(hashes)
+            ):
+                raise ValueError("invalid request")
             configured = _TierConfig(offer.pool_layouts, None)
             self._recovery.configure(configured.pool_layouts)
         except ValueError as error:
