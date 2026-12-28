@@ -139,9 +139,7 @@ def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
     pair.until(lambda: feed._ids == {2})
 
 
-def test_feed_lists_an_invalidated_block_until_the_guard_drops_it(
-    holding, monkeypatch
-):
+def test_feed_lists_an_invalidated_block_until_the_guard_drops_it(holding, monkeypatch):
     monkeypatch.setattr(residency_module, "_SIGN_OF_LIFE_SECONDS", 0.01)
     pair, feed = holding
     reader, guard = pair.source, pair.target
@@ -229,6 +227,19 @@ def test_prefetch_refused_by_a_full_guard_evicts_no_block(holding, digest, monke
     pair.until(lambda: handle in reader.results)
     assert all(reader.results[handle][key].success for key in refs)
     assert reader.primary.raw == b"b" * 16 + b"a" * 16
+
+
+def test_guard_sees_that_two_cache_groups_share_an_id(holding):
+    pair, feed = holding
+    reader, core = pair.source, pair.target.guard._core
+    _remove(pair.target, 2)  # Room for the other group's block, so none is evicted.
+    pair.until(lambda: feed._ids == {1})
+    reader.deposit(_key(1, group=1))
+    reader.agent.state = "DONE"
+    offer = _independent("group", "tcp://guard:1", [1], "kv.prefetch")
+    reader.kvcr.submit_hint(_envelope(offer))
+    pair.until(lambda: not feed._ids)
+    assert core._block_hash_map[1] == {_KEY, _key(1, group=1)}
 
 
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
@@ -476,39 +487,22 @@ def _record(block_hash):
 
 def test_feed_lists_a_block_only_while_its_hash_resolves_to_it():
     feed, index = _feed()
-    native_id = (1 << 64) - 1
-    key, other = _key(native_id, prefix=b"a"), _key(native_id, prefix=b"b")
-    record = _record(native_id)
-
+    key, record = _key(1), _record(1)
     feed._observe(key, record)  # A cache hit records the hash before the index does.
     assert not feed._ids
-    index[native_id] = key
+    index[1] = _key(1, prefix=b"other")
     feed._observe(key, record)
-    assert feed._ids == {native_id}
-
-    index[native_id] = {key, other}
-    feed._observe(other, _record(native_id))
     assert not feed._ids
-
-    index[native_id] = key
+    index[1] = key
+    record.local_dram.pending_labels = {""}
     feed._observe(key, record)
-    assert feed._ids == {native_id}
+    assert not feed._ids
+    record.local_dram.pending_labels = set()
+    feed._observe(key, record)
+    assert feed._ids == {1}
     record.local_dram = None
     feed._observe(key, record)  # A removal is reported before the index drops it.
-    assert index[native_id] == key
-    assert not feed._ids
-
-
-def test_feed_omits_partial_blocks_and_hashes_that_are_not_the_keys():
-    feed, index = _feed()
-    partial = _record(1)
-    partial.local_dram.pending_labels = {""}
-    index.update({1: _key(1), 2: _key(3), b"4": _key(4)})
-    feed._observe(_key(1), partial)
-    feed._observe(_key(3), _record(2))
-    feed._observe(_key(4), _record(b"4"))
-    feed._observe(_key(5), _record(None))
-    assert not feed._ids
+    assert index[1] == key and not feed._ids
 
 
 def _store(feed, index, *block_hashes):
@@ -562,12 +556,12 @@ def test_feed_sends_changes_at_once_and_a_sign_of_life_every_second(monkeypatch)
     feed.publish()  # A failed send does not stop the Guard.
 
 
-def test_feed_empties_the_routers_once_a_second_group_appears():
+def test_feed_empties_the_routers_once_two_blocks_share_an_id():
     feed, index = _feed()
-    _store(feed, index, 1)
+    _store(feed, index, 1, 2)
     _published(feed)
-    index[2] = _key(2, group=1)
-    feed._observe(index[2], _record(2))
+    index[2] = {_key(2), _key(2, group=1)}
+    feed._observe(_key(2, group=1), _record(2))
     _store(feed, index, 3)
     assert _published(feed) == [{"complete_native_ids": []}]
     _store(feed, index, 4)

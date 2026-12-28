@@ -22,7 +22,7 @@ _MAX_QUEUED = 10_000
 
 
 class _ResidencyFeed:
-    """Tell subscribers which vLLM block hashes a pull from this Guard can resolve.
+    """Tell subscribers the engine's IDs of the blocks this Guard can serve.
 
     A new subscription brings the whole list to all of them; after it come only
     changes and signs of life. Bound before the Guard's actor thread starts and
@@ -33,8 +33,9 @@ class _ResidencyFeed:
         self._bind_endpoint = f"tcp://{bind_host}:{bind_port}"
         self._socket: zmq.Socket | None = None
         self._next_sign_of_life = 0.0
-        # A hash names one block here, but one block per group on the engine.
-        self._single_group = True
+        # With several cache groups, each has its own key for one ID, and the Guard
+        # cannot tell whether it holds them all.
+        self._one_key_per_id = True
         self._ids: set[int] = set()
         self._changed: set[int] = set()  # Added or removed since the last message.
         self._list_due = False
@@ -60,25 +61,23 @@ class _ResidencyFeed:
         core._local_dram._pools.observe_residency(self._observe)
 
     def _observe(self, key: BlockKey, record: "_BlockRecord") -> None:
-        # vLLM keys end in the block hash and four bytes of KV cache group index.
-        if self._single_group and key[-4:] != bytes(4):
+        # The offering worker's key adapter made this ID; it needs no conversion.
+        block_hash, local = record.block_hash, record.local_dram
+        resolved = self._block_hash_map.get(block_hash)
+        if self._one_key_per_id and isinstance(resolved, set):
             logger.warning(
-                "KVCR residency feed stays empty: block %r is not in KV cache group 0",
-                key,
+                "KVCR residency feed stays empty: several blocks share ID %r",
+                block_hash,
             )
-            self._single_group = False
+            self._one_key_per_id = False
             self._ids.clear()
             self._list_due = True
-        block_hash, local = record.block_hash, record.local_dram
         listed = (
-            self._single_group
+            self._one_key_per_id
             and local is not None
             and not local.pending_labels
-            # The index can lag this call: it may still name a removed block, not
-            # name a new one yet, or hold a set when two blocks share the hash.
-            and self._block_hash_map.get(block_hash) == key
-            # The ID that vLLM reports in its KV events: the digest's low 64 bits.
-            and int.from_bytes(key[-12:-4], "big") == block_hash
+            # The index can lag: it may name a removed block, or not a new one yet.
+            and resolved == key
         )
         if listed != (block_hash in self._ids):
             self._ids ^= {block_hash}
