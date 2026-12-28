@@ -318,7 +318,7 @@ and either the full list or the changes since the previous message:
 
 The IDs are in no particular order. Each is the block hash that the engine reports in its own KV events, as an integer: for vLLM, the low 64 bits of the hash, which is the form it reports unless `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0`.
 
-Every new subscription, including the one ZMQ makes when it reconnects, brings one full list to all subscribers. Changes follow as soon as the KVCR Guard stores or drops blocks. Once a second it also sends a message with both change arrays empty, as a sign of life. A new subscriber can get changes before its first list. Before the KVCR Guard accepts its first offer it sends nothing; subscribers that are waiting get the list right after that.
+Every new subscription, including the one ZMQ makes when it reconnects, brings one full list to all subscribers. ZMQ makes that one only while the subscriber keeps polling its socket. Changes follow as soon as the KVCR Guard stores or drops blocks. Once a second it also sends a message with both change arrays empty, as a sign of life. A new subscriber can get changes before its first list. Before the KVCR Guard accepts its first offer it sends nothing; subscribers that are waiting get the list right after that.
 
 A subscriber must drop all IDs when `guard_incarnation` changes. After 3 seconds without a message, it must stop using the IDs, close its `SUB` socket and create a new one, which brings a new list: the KVCR Guard stops sending when it fails or exits, and can pause during long operations.
 

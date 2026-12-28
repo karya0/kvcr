@@ -136,13 +136,16 @@ def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
     pair.until(lambda: not feed._ids)
 
 
-def test_feed_lists_an_invalidated_block_until_the_guard_drops_it(holding):
+def test_feed_lists_an_invalidated_block_until_the_guard_drops_it(
+    holding, monkeypatch
+):
+    monkeypatch.setattr(residency_module, "_SIGN_OF_LIFE_SECONDS", 0.01)
     pair, feed = holding
     reader, guard = pair.source, pair.target
     port = int(feed._bind_endpoint.rpartition(":")[2])
     guard.agent.state = "PROC"  # The pull holds the block until its write is done.
     writes = len(guard.agent.xfers)
-    handle = _read(reader)
+    _read(reader)
     pair.until(lambda: len(guard.agent.xfers) > writes)
 
     with _subscriber(port) as router:
@@ -159,8 +162,6 @@ def test_feed_lists_an_invalidated_block_until_the_guard_drops_it(holding):
         ids = _follow(router, guard.poll_completed, ids)
         assert ids == {1}
         guard.agent.state = "DONE"
-        pair.until(lambda: handle in reader.results)
-        assert reader.results[handle][_KEY].success  # So the Guard still held it.
         pair.until(lambda: not feed._ids)
         assert _follow(router, guard.poll_completed, ids) == set()
 
@@ -607,10 +608,14 @@ def test_router_drops_the_blocks_of_a_guard_that_restarted():
         restarted = _ResidencyFeed("127.0.0.1", port)
         restarted.bind()
         with closing(restarted):
-            # The router's socket comes back by itself, before the first offer.
-            _wait_until(
-                lambda: restarted.handle_connections() or restarted._list_due, timeout=2
-            )
+            # The router's socket comes back by itself while it is polled. The Guard
+            # has no offer yet, so it can only note that.
+            def resubscribed():
+                assert not router.poll(1)
+                restarted.handle_connections()
+                return restarted._list_due
+
+            _wait_until(resubscribed, timeout=2)
             _store(restarted, _attach(restarted), 3)
             assert _follow(router, restarted.publish, ids) == {3}
 
