@@ -1536,15 +1536,11 @@ def test_capacity_only_options_go_together() -> None:
     assert parsed.control_advertise_host == "guard"
     assert parsed.residency_port is None
     capacity = one_guard + port + host
-    feed, groups = ["--residency-port", "7001"], ["--vllm-group-count", "1"]
-    parsed = _parse_args(args + capacity + feed + groups)
-    assert (parsed.residency_port, parsed.vllm_group_count) == (7001, 1)
+    feed = ["--residency-port", "7001"]
+    assert _parse_args(args + capacity + feed).residency_port == 7001
     for invalid in (
-        feed + groups,
-        capacity + feed,
-        capacity + groups,
-        capacity + feed + ["--vllm-group-count", "2"],
-        capacity + ["--residency-port", "65536"] + groups,
+        feed,
+        capacity + ["--residency-port", "65536"],
         one_guard + port,
         one_guard + host,
         port + host,  # The base arguments ask for two Guards.
