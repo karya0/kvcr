@@ -302,19 +302,31 @@ This mode refuses claims and has no recovery: a restarted Guard starts empty. It
 
 ##### Residency feed
 
-With `--residency-port 7001` and `--vllm-group-count 1`, the KVCR Guard tells other processes, such as a router event publisher, which vLLM blocks it can serve. It binds a ZMQ `PUB` socket on that port, and the service does not start if the port is taken. After the KVCR Guard accepts its first offer, it sends the full list about once a second, whether or not anything changed and even if the list is empty. Subscribe with an empty topic. Each message is one frame that holds a msgpack map:
+With `--residency-port 7001` and `--vllm-group-count 1`, the KVCR Guard tells other processes, such as a router, which blocks it can serve. It binds a ZMQ `XPUB` socket on that port, and the service does not start if the port is taken. Connect a `SUB` socket and subscribe with an empty topic. Each message is one frame that holds a msgpack map with these two fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `guard_endpoint` | string | Control endpoint that workers pull from, such as `tcp://10.0.0.5:7000` |
 | `guard_incarnation` | string | 32 hexadecimal characters; a new value means a new, empty KVCR Guard |
-| `complete_native_ids` | array of unsigned 64-bit integers | Block hashes, in no particular order |
 
-Each message replaces the previous one, so a lost message needs no recovery. A subscriber must drop every ID that is missing from the next message, and drop all IDs when `guard_incarnation` changes. After 3 seconds without a message, it must drop all IDs, close its `SUB` socket, create a new one, and rebuild from the next list: the KVCR Guard stops sending when it fails or exits, and can pause during long operations. The KVCR Guard never waits for a subscriber. It queues at most one unsent message for a slow one and drops newer messages until that one is sent. That limit covers only the KVCR Guard's own queue: older lists can still sit in TCP or subscriber buffers, so reading on from the old socket could restore blocks that are gone.
+and either the full list or the changes since the previous message:
 
-An ID is listed while the KVCR Guard holds all pieces of its block, has not started to remove it, and holds no other block with the same hash. After one of two blocks that share a hash is evicted, the other stays unlisted until it is stored again. The list holds at most 16,384 IDs. Beyond that, the KVCR Guard still serves the blocks stored longest ago but no longer lists them, and logs one warning the first time this happens. A router that matches contiguous prefixes then gives no hint for listed blocks that follow an unlisted one; this costs cache hits, not correctness.
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `complete_native_ids` | array of unsigned 64-bit integers | All IDs; replaces every ID the subscriber has for this KVCR Guard |
+| `added_native_ids`, `removed_native_ids` | arrays of unsigned 64-bit integers | IDs to add and to remove; no ID is in both |
 
-The feed supports only vLLM workers with one KV cache group, because a block hash cannot say which group its block belongs to. The service refuses to start if `--vllm-group-count` is missing or not 1. If the KVCR Guard stores a block of another group although the count is 1, it logs a warning and the list stays empty until the service restarts.
+The IDs are in no particular order. Each is the block hash that the engine reports in its own KV events, as an integer: for vLLM, the low 64 bits of the hash, which is the form it reports unless `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0`.
+
+Every new subscription, including the one ZMQ makes when it reconnects, brings one full list to all subscribers. Changes follow as soon as the KVCR Guard stores or drops blocks. Once a second it also sends a message with both change arrays empty, as a sign of life. A new subscriber can get changes before its first list. Before the KVCR Guard accepts its first offer it sends nothing; subscribers that are waiting get the list right after that.
+
+A subscriber must drop all IDs when `guard_incarnation` changes. After 3 seconds without a message, it must stop using the IDs, close its `SUB` socket and create a new one, which brings a new list: the KVCR Guard stops sending when it fails or exits, and can pause during long operations.
+
+The KVCR Guard never waits for a subscriber. It queues up to 10,000 messages for a slow one and drops newer messages for that subscriber while the queue is full. Nothing reports or repeats a dropped message. A lost addition costs cache hits, and a lost removal costs failed lookups, until the next full list. The list has no size limit and takes about 9 bytes per ID, so set the subscriber's maximum message size, if any, to fit the KVCR Guard's pools.
+
+An ID is listed from when the KVCR Guard holds all pieces of its block until it drops the block, unless it holds another block with the same hash. A block whose removal waits for a running pull is still listed, though new pulls of it fail. After one of two blocks that share a hash is evicted, the other stays unlisted until it is stored again.
+
+The feed supports only vLLM workers with one KV cache group, because a block hash cannot say which group its block belongs to. The service refuses to start if `--vllm-group-count` is missing or not 1. If the KVCR Guard stores a block of another group although the count is 1, it logs a warning, sends an empty list, and lists nothing until the service restarts.
 
 #### Crash recovery
 

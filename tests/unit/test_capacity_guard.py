@@ -28,7 +28,6 @@ from test_guard import _TEST_DIGEST, _TEST_SPEC, _fake_attachment, _guard
 from test_hints_fetch import _envelope, _independent
 from test_kvcr_remote_target import _CopyingWriteAgent, _Pair, _Peer, _set_digest
 
-from kvcr.backends.local_dram_pools import _SourceState
 from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch, _TargetMetadata
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from kvcr.service import guard as guard_module
@@ -126,7 +125,7 @@ def _remove(guard):
 def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
     pair, feed = holding
     reader, guard = pair.source, pair.target
-    assert feed.block_hashes() == [1]
+    assert feed._ids == {1}
 
     handle = _read(reader)
     pair.until(lambda: handle in reader.results)
@@ -134,26 +133,36 @@ def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
     assert reader.primary.raw[16:] == b"a" * 16
 
     _remove(guard)
-    pair.until(lambda: not feed.block_hashes())
+    pair.until(lambda: not feed._ids)
 
 
-def test_feed_omits_an_invalidated_block_that_a_pull_still_reads(holding):
+def test_feed_lists_an_invalidated_block_until_the_guard_drops_it(holding):
     pair, feed = holding
     reader, guard = pair.source, pair.target
+    port = int(feed._bind_endpoint.rpartition(":")[2])
     guard.agent.state = "PROC"  # The pull holds the block until its write is done.
     writes = len(guard.agent.xfers)
     handle = _read(reader)
     pair.until(lambda: len(guard.agent.xfers) > writes)
-    assert feed.block_hashes() == [1]
 
-    _remove(guard)
-    pair.pump()
-    assert feed.block_hashes() == []
+    with _subscriber(port) as router:
+        _remove(guard)
+        ids = _follow(router, guard.poll_completed)
+        # As a move that failed does.
+        guard.guard._core._invalidation_handler.reopen((_KEY,))
+        with _subscriber(port) as later:
+            assert _follow(later, guard.poll_completed) == {1}
+        ids = _follow(router, guard.poll_completed, ids)
+        assert ids == {1}
 
-    guard.agent.state = "DONE"
-    pair.until(lambda: handle in reader.results)
-    assert reader.results[handle][_KEY].success  # So the Guard still held it.
-    assert feed.block_hashes() == []
+        _remove(guard)
+        ids = _follow(router, guard.poll_completed, ids)
+        assert ids == {1}
+        guard.agent.state = "DONE"
+        pair.until(lambda: handle in reader.results)
+        assert reader.results[handle][_KEY].success  # So the Guard still held it.
+        pair.until(lambda: not feed._ids)
+        assert _follow(router, guard.poll_completed, ids) == set()
 
 
 @pytest.mark.parametrize("digest", [None, "other"])
@@ -190,7 +199,7 @@ def test_serving_guard_gets_no_block_offered_with_another_digest(holding, digest
     assert refusals() == ["layout_mismatch"]
     pair.until(lambda: not core._independent_hint_handler._pending_operations)
     assert len(reader.agent.xfers) == writes
-    assert feed.block_hashes() == [1]
+    assert feed._ids == {1}
 
 
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
@@ -259,6 +268,29 @@ def _receive(lists):
     return msgspec.msgpack.decode(frame)
 
 
+def _follow(lists, publish, ids=frozenset()):
+    """Return the IDs a router holds once it has read what is sent to it."""
+    _wait_until(lambda: publish() or lists.poll(1), timeout=5)
+    while lists.poll(100):
+        message = _receive(lists)
+        ids = set(message.get("complete_native_ids", ids))
+        ids |= set(message.get("added_native_ids", ()))
+        ids -= set(message.get("removed_native_ids", ()))
+    return ids
+
+
+def _changes(added=(), removed=()):
+    return {"added_native_ids": [*added], "removed_native_ids": [*removed]}
+
+
+def _port_is_free(port):  # ZMQ releases it shortly after the close.
+    try:
+        socket.create_server(("127.0.0.1", port)).close()
+    except OSError:
+        return False
+    return True
+
+
 def test_service_hands_the_guard_channel_to_its_core(tmp_path):
     """The Guard reads the first offer and its core then uses the same socket."""
     page_size = os.sysconf("SC_PAGE_SIZE")
@@ -299,7 +331,7 @@ def test_service_hands_the_guard_channel_to_its_core(tmp_path):
 def test_restarted_guard_publishes_a_new_incarnation_on_the_same_port(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(residency_module, "_PUBLISH_SECONDS", 0.01)
+    monkeypatch.setattr(residency_module, "_SIGN_OF_LIFE_SECONDS", 0.01)
     control_port, feed_port = free_port(), free_port()
     offer = {
         "layouts": [("", os.sysconf("SC_PAGE_SIZE"))],
@@ -323,8 +355,9 @@ def test_restarted_guard_publishes_a_new_incarnation_on_the_same_port(
                     assert not other.poll(10)
             assert not lists.poll(0)  # Silent until the Guard accepts an offer.
             offers.send(_offer(**offer))
-            first = _receive(lists)
-            assert _receive(lists) == first  # Sent again, though nothing changed.
+            first, second = _receive(lists), _receive(lists)
+            assert first.pop("complete_native_ids") == []  # It asked before the offer.
+            assert second == first | _changes()  # A sign of life.
             incarnations.add(first["guard_incarnation"])
         context.term()  # Returns once every socket has released its port.
     assert len(incarnations) == 2
@@ -369,15 +402,7 @@ def test_a_core_that_will_not_stop_does_not_keep_the_feed_port(tmp_path):
         guard.close()
 
     attachment.close.assert_not_called()  # The pool stays mapped.
-
-    def port_is_free():  # ZMQ releases it shortly after the close.
-        try:
-            socket.create_server(("127.0.0.1", port)).close()
-        except OSError:
-            return False
-        return True
-
-    _wait_until(port_is_free, timeout=5)
+    _wait_until(lambda: _port_is_free(port), timeout=5)
     with closing(_service(tmp_path, free_port(), port)):
         pass
     core.is_quiescent.return_value = True
@@ -395,12 +420,16 @@ def test_service_does_not_start_if_the_feed_port_is_taken(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def _feed(port=0):
+def _attach(feed):
     core = Mock(_block_hash_map={})
     core._remote_fw_dram._dangling_ops.incarnation = "guard-process"
-    feed = _ResidencyFeed("127.0.0.1", port)
     feed.attach(core, "tcp://guard:1")
-    return feed, core._block_hash_map
+    return core._block_hash_map
+
+
+def _feed(port=0):
+    feed = _ResidencyFeed("127.0.0.1", port)
+    return feed, _attach(feed)
 
 
 def _record(block_hash):
@@ -416,39 +445,22 @@ def test_feed_lists_a_block_only_while_its_hash_resolves_to_it():
     record = _record(native_id)
 
     feed._observe(key, record)  # A cache hit records the hash before the index does.
-    assert feed.block_hashes() == []
+    assert not feed._ids
     index[native_id] = key
     feed._observe(key, record)
-    assert feed.block_hashes() == [native_id]
+    assert feed._ids == {native_id}
 
     index[native_id] = {key, other}
     feed._observe(other, _record(native_id))
-    assert feed.block_hashes() == []
+    assert not feed._ids
 
     index[native_id] = key
     feed._observe(key, record)
-    assert feed.block_hashes() == [native_id]
+    assert feed._ids == {native_id}
     record.local_dram = None
     feed._observe(key, record)  # A removal is reported before the index drops it.
     assert index[native_id] == key
-    assert feed.block_hashes() == []
-
-
-def test_feed_omits_a_block_withdrawn_without_an_observer_call():
-    feed, index = _feed()
-    state = _SourceState()
-    feed._source_index = state.index
-    for block_hash in (1, 2):
-        index[block_hash] = state.index[_key(block_hash)] = _key(block_hash)
-        feed._observe(_key(block_hash), _record(block_hash))
-    assert feed.block_hashes() == [1, 2]
-
-    state.withdraw(_key(1))  # As a submitted invalidation does.
-    assert feed.block_hashes() == [2]
-    state.index[_key(1)] = _key(1)  # A failed move republishes it, also silently.
-    assert feed.block_hashes() == [1, 2]
-    index[1] = {_key(1), _key(1, prefix=b"b")}  # Shared before the observer hears.
-    assert feed.block_hashes() == [2]
+    assert not feed._ids
 
 
 def test_feed_omits_partial_blocks_and_hashes_that_are_not_the_keys():
@@ -460,80 +472,179 @@ def test_feed_omits_partial_blocks_and_hashes_that_are_not_the_keys():
     feed._observe(_key(3), _record(2))
     feed._observe(_key(4), _record(b"4"))
     feed._observe(_key(5), _record(None))
-    assert feed.block_hashes() == []
+    assert not feed._ids
 
 
-def test_feed_stays_empty_once_a_second_group_appears():
-    feed, index = _feed()
-    index.update({1: _key(1), 2: _key(2, group=1), 3: _key(3)})
-    feed._observe(_key(1), _record(1))
-    assert feed.block_hashes() == [1]
-    for block_hash in (2, 3):
-        feed._observe(index[block_hash], _record(block_hash))
-        assert feed.block_hashes() == []
+def _store(feed, index, *block_hashes):
+    for block_hash in block_hashes:
+        index[block_hash] = _key(block_hash)
+        feed._observe(_key(block_hash), _record(block_hash))
 
 
-def test_feed_keeps_the_newest_ids(monkeypatch, caplog):
-    monkeypatch.setattr(residency_module, "_MAX_IDS", 2)
-    feed, index = _feed()
-
-    def store(*block_hashes):
-        for block_hash in block_hashes:
-            index[block_hash] = _key(block_hash)
-            feed._observe(_key(block_hash), _record(block_hash))
-
-    def cap_warnings():
-        return sum("lists only the newest" in message for message in caplog.messages)
-
-    store(1, 2)
-    assert cap_warnings() == 0
-    store(3)
-    assert feed.block_hashes() == [2, 3]
-    store(4, 5)
-    assert cap_warnings() == 1
+def _drop(feed, block_hash):
+    record = _record(block_hash)
+    record.local_dram = None
+    feed._observe(_key(block_hash), record)
 
 
-def test_feed_sends_its_list_as_one_message(monkeypatch):
-    monkeypatch.setattr(residency_module, "_PUBLISH_SECONDS", 0)
-    port, native_id = free_port(), (1 << 64) - 1
-    feed, index = _feed(port)
-    index[native_id] = _key(native_id)
-    feed._observe(_key(native_id), _record(native_id))
-    feed.bind()
-    with closing(feed), _subscriber(port) as lists:
-        _wait_until(lambda: feed.publish() or lists.poll(1), timeout=5)
-        assert _receive(lists) == {
-            "guard_endpoint": "tcp://guard:1",
-            "guard_incarnation": "guard-process",
-            "complete_native_ids": [native_id],
-        }
+def _published(feed):
+    """The IDs in each message that one poll sends."""
+    feed._socket = Mock()
+    feed._socket.recv.side_effect = zmq.Again
+    feed.publish()
+    sent = [msgspec.msgpack.decode(c.args[0]) for c in feed._socket.send.mock_calls]
+    return [{k: sorted(v) for k, v in m.items() if "native" in k} for m in sent]
 
 
-def test_feed_sends_once_a_second_and_drops_a_failed_send(monkeypatch):
+def test_feed_sends_changes_at_once_and_a_sign_of_life_every_second(monkeypatch):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(
         residency_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
     )
-    feed, _ = _feed()
-    feed._socket = Mock()
+    feed, index = _feed()
+    _store(feed, index, 1, 2)
+    assert _published(feed) == [_changes(added=[1, 2]), _changes()]
+    _drop(feed, 1)
+    _drop(feed, 2)
+    _store(feed, index, 2, 3)
+    assert _published(feed) == [_changes(added=[3], removed=[1])]
+    assert _published(feed) == []
+
+    signs = []
+    for step in range(1, 26):  # Changes in every poll do not hold it back.
+        clock.now = step / 10
+        _store(feed, index, 100 + step)
+        change, *sign = _published(feed)
+        assert change == _changes(added=[100 + step])
+        if sign:
+            assert sign == [_changes()]
+            signs.append(clock.now)
+    assert signs == [1.0, 2.0]
+
+    clock.now = 3.0
     feed._socket.send.side_effect = zmq.ZMQError
-    for clock.now, sends in ((0.0, 1), (0.9, 1), (1.0, 2), (2.0, 3)):
+    feed.publish()  # A failed send does not stop the Guard.
+
+
+def test_feed_empties_the_routers_once_a_second_group_appears():
+    feed, index = _feed()
+    _store(feed, index, 1)
+    _published(feed)
+    index[2] = _key(2, group=1)
+    feed._observe(index[2], _record(2))
+    _store(feed, index, 3)
+    assert _published(feed) == [{"complete_native_ids": []}]
+    _store(feed, index, 4)
+    assert _published(feed) == []
+
+
+def test_every_subscription_brings_all_routers_the_list(monkeypatch):
+    monkeypatch.setattr(residency_module, "_SIGN_OF_LIFE_SECONDS", 3600)
+    port, native_id = free_port(), (1 << 64) - 1
+    feed, index = _feed(port)
+    feed.bind()
+
+    def assert_list(*routers):
+        for lists in routers:
+            _wait_until(lambda lists=lists: feed.publish() or lists.poll(1), timeout=5)
+            assert _receive(lists) == {
+                "guard_endpoint": "tcp://guard:1",
+                "guard_incarnation": "guard-process",
+                "complete_native_ids": [native_id],
+            }
+
+    def assert_silence(lists):
+        for _ in range(20):
+            feed.publish()
+            assert not lists.poll(10)
+
+    with closing(feed):
+        _store(feed, index, native_id)
+        feed.publish()  # Nobody gets this change, nor the only sign of life.
+        with _subscriber(port) as first:
+            assert_list(first)
+            with _subscriber(port) as second:  # An equal subscription.
+                assert_list(first, second)
+                second.disconnect(f"tcp://127.0.0.1:{port}")
+                assert_silence(first)
+                second.connect(f"tcp://127.0.0.1:{port}")
+                assert_list(first, second)
+            assert_silence(first)
+
+
+def test_routers_that_subscribe_during_changes_end_with_the_guards_ids():
+    port = free_port()
+    feed, index = _feed(port)
+    feed.bind()
+    hashes = iter(range(1, 1 << 20))
+
+    def change():
+        block_hash = next(hashes)
+        _store(feed, index, block_hash)
+        if block_hash % 3 == 0:
+            _drop(feed, block_hash - 1)
         feed.publish()
-        assert feed._socket.send.call_count == sends
+
+    with closing(feed), _subscriber(port) as first:
+        ids = _follow(first, change)
+        with _subscriber(port) as second:
+            second_ids = _follow(second, change)
+            ids = _follow(first, change, ids)
+            second_ids = _follow(second, lambda: None, second_ids)
+        assert ids == second_ids == feed._ids
+
+
+def test_router_drops_the_blocks_of_a_guard_that_restarted():
+    port = free_port()
+    feed, index = _feed(port)
+    feed.bind()
+    with _subscriber(port) as router:
+        with closing(feed):
+            _store(feed, index, 1, 2)
+            ids = _follow(router, feed.publish)
+            assert ids == {1, 2}
+        _wait_until(lambda: _port_is_free(port), timeout=5)
+        restarted = _ResidencyFeed("127.0.0.1", port)
+        restarted.bind()
+        with closing(restarted):
+            # The router's socket comes back by itself, before the first offer.
+            _wait_until(
+                lambda: restarted.handle_connections() or restarted._list_due, timeout=2
+            )
+            _store(restarted, _attach(restarted), 3)
+            assert _follow(router, restarted.publish, ids) == {3}
+
+
+def test_burst_reaches_a_slow_subscriber_in_full():
+    port, burst = free_port(), range(5000)
+    feed, index = _feed(port)
+    feed.bind()
+    with closing(feed), _subscriber(port) as slow:
+        _follow(slow, feed.publish)
+        feed._endpoint = "x" * 10_000  # More than the buffers behind the queue hold.
+        for block_hash in burst:
+            _store(feed, index, block_hash)
+            feed.publish()
+        assert _follow(slow, feed.publish) == {*burst}
 
 
 def test_stalled_subscriber_does_not_block_or_grow_the_guard(monkeypatch):
-    monkeypatch.setattr(residency_module, "_PUBLISH_SECONDS", 0)
+    monkeypatch.setattr(residency_module, "_MAX_QUEUED", 1)
     port, sends = free_port(), 200
     feed, _ = _feed(port)
-    feed.block_hashes = lambda: [(1 << 64) - 1] * residency_module._MAX_IDS
+    feed._ids = set(range(1 << 63, (1 << 63) + 16_384))
     feed.bind()
+
+    def publish():
+        feed._list_due = True
+        feed.publish()
+
     with closing(feed), _subscriber(port) as stalled:
-        _wait_until(lambda: feed.publish() or stalled.poll(1), timeout=5)
+        _wait_until(lambda: publish() or stalled.poll(1), timeout=5)
         for _ in range(sends):
-            feed.publish()
+            publish()
         with _subscriber(port) as live:
-            _wait_until(lambda: feed.publish() or live.poll(1), timeout=5)
+            _wait_until(lambda: publish() or live.poll(1), timeout=5)
         received = 0
         while stalled.poll(200):
             stalled.recv()
