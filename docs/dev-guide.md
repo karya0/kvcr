@@ -325,9 +325,9 @@ A subscriber must drop all IDs when `guard_incarnation` changes. After 3 seconds
 
 The KVCR Guard never waits for a subscriber. It queues up to 10,000 messages for a slow one and drops newer messages for that subscriber while the queue is full. Nothing reports or repeats a dropped message. A lost addition costs cache hits, and a lost removal costs failed lookups, until the next full list. The list has no size limit and takes about 9 bytes per ID, so set the subscriber's maximum message size, if any, to fit the KVCR Guard's pools.
 
-An ID is listed from when the KVCR Guard holds all pieces of its block until it drops the block. A block whose removal waits for a running pull is still listed, though new pulls of it fail.
+An ID is listed from when the KVCR Guard holds all pieces of its block until it drops the last block with that ID. A block whose removal waits for a running pull is still listed, though new pulls of it fail.
 
-Use the feed only for models with one KV cache group. With several, every group has its own block for the same ID, and the KVCR Guard cannot tell whether it holds all of them, so a listed ID can miss a group's data; pulls name the full key, so this costs failed lookups, not wrong data. Once two blocks share an ID, the KVCR Guard logs a warning, sends an empty list, and lists nothing until the service restarts.
+Use the feed only for models with one KV cache group. With several, every group has its own block for the same ID, so an ID can be listed while the block of one group is missing, and a pull of that block then fails as an ordinary miss.
 
 #### Crash recovery
 

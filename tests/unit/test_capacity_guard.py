@@ -239,8 +239,21 @@ def test_guard_sees_that_two_cache_groups_share_an_id(holding):
     reader.agent.state = "DONE"
     offer = _independent("group", "tcp://guard:1", [1], "kv.prefetch")
     reader.kvcr.submit_hint(_envelope(offer))
-    pair.until(lambda: not feed._ids)
-    assert core._block_hash_map[1] == {_KEY, _key(1, group=1)}
+    both = {_KEY, _key(1, group=1)}
+    pair.until(lambda: core._block_hash_map[1] == both)
+    assert feed._ids == {1}
+
+    # The Guard is full, so the next block takes the place of one of the two.
+    reader.deposit(_LATER_KEY)
+    reader.agent.state = "DONE"
+    offer = _independent("later", "tcp://guard:1", [3], "kv.prefetch")
+    reader.kvcr.submit_hint(_envelope(offer))
+    pair.until(lambda: 3 in feed._ids)
+    assert core._block_hash_map[1] in both
+    assert feed._ids == {1, 3}
+
+    _remove(pair.target)
+    pair.until(lambda: feed._ids == {3})
 
 
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
@@ -491,9 +504,6 @@ def test_feed_lists_a_block_only_while_its_hash_resolves_to_it():
     key, record = _key(1), _record(1)
     feed._observe(key, record)  # A cache hit records the hash before the index does.
     assert not feed._ids
-    index[1] = _key(1, prefix=b"other")
-    feed._observe(key, record)
-    assert not feed._ids
     index[1] = key
     record.local_dram.pending_labels = {""}
     feed._observe(key, record)
@@ -512,10 +522,10 @@ def _store(feed, index, *block_hashes):
         feed._observe(_key(block_hash), _record(block_hash))
 
 
-def _drop(feed, block_hash):
+def _drop(feed, block_hash, group=0):
     record = _record(block_hash)
     record.local_dram = None
-    feed._observe(_key(block_hash), record)
+    feed._observe(_key(block_hash, group), record)
 
 
 def _published(feed):
@@ -557,16 +567,31 @@ def test_feed_sends_changes_at_once_and_a_sign_of_life_every_second(monkeypatch)
     feed.publish()  # A failed send does not stop the Guard.
 
 
-def test_feed_empties_the_routers_once_two_blocks_share_an_id():
+@pytest.mark.parametrize("first,last", [(0, 1), (1, 0)])
+def test_feed_lists_a_shared_id_until_its_last_block_is_gone(monkeypatch, first, last):
+    monkeypatch.setattr(residency_module, "_SIGN_OF_LIFE_SECONDS", 3600)
     feed, index = _feed()
-    _store(feed, index, 1, 2)
-    _published(feed)
-    index[2] = {_key(2), _key(2, group=1)}
-    feed._observe(_key(2, group=1), _record(2))
-    _store(feed, index, 3)
-    assert _published(feed) == [{"complete_native_ids": []}]
-    _store(feed, index, 4)
+
+    def full_list():
+        feed._list_due = True  # As a new subscription does.
+        return _published(feed)
+
+    _store(feed, index, 1)
+    assert _published(feed) == [_changes(added=[1]), _changes()]
+    index[1] = {_key(1), _key(1, group=1)}
+    feed._observe(_key(1, group=1), _record(1))
     assert _published(feed) == []
+    assert full_list() == [{"complete_native_ids": [1]}]
+
+    _drop(feed, 1, first)
+    index[1] = _key(1, last)
+    assert _published(feed) == []
+    assert full_list() == [{"complete_native_ids": [1]}]
+
+    _drop(feed, 1, last)
+    del index[1]
+    assert _published(feed) == [_changes(removed=[1])]
+    assert full_list() == [{"complete_native_ids": []}]
 
 
 def test_every_subscription_brings_all_routers_the_list(monkeypatch):

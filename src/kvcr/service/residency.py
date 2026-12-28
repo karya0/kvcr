@@ -33,9 +33,6 @@ class _ResidencyFeed:
         self._bind_endpoint = f"tcp://{bind_host}:{bind_port}"
         self._socket: zmq.Socket | None = None
         self._next_sign_of_life = 0.0
-        # With several cache groups, each has its own key for one ID, and the Guard
-        # cannot tell whether it holds them all.
-        self._one_key_per_id = True
         self._ids: set[int] = set()
         self._changed: set[int] = set()  # Added or removed since the last message.
         self._list_due = False
@@ -64,21 +61,12 @@ class _ResidencyFeed:
         # The offering worker's key adapter made this ID; it needs no conversion.
         block_hash, local = record.block_hash, record.local_dram
         resolved = self._block_hash_map.get(block_hash)
-        if self._one_key_per_id and isinstance(resolved, set):
-            logger.warning(
-                "KVCR residency feed stays empty: several blocks share ID %r",
-                block_hash,
-            )
-            self._one_key_per_id = False
-            self._ids.clear()
-            self._list_due = True
-        listed = (
-            self._one_key_per_id
-            and local is not None
-            and not local.pending_labels
-            # The index can lag: it may name a removed block, or not a new one yet.
-            and resolved == key
-        )
+        if resolved == key:
+            # The index can lag: it may still name a removed block.
+            listed = local is not None and not local.pending_labels
+        else:
+            # Another block has this ID too, or the index does not name this one yet.
+            listed = resolved is not None
         if listed != (block_hash in self._ids):
             self._ids ^= {block_hash}
             self._changed ^= {block_hash}  # A second change undoes the first.
