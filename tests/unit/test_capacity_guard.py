@@ -256,6 +256,33 @@ def test_guard_sees_that_two_cache_groups_share_an_id(holding):
     pair.until(lambda: feed._ids == {3})
 
 
+def test_feed_reads_a_bounded_number_of_subscriptions_per_call():
+    events = [b"\x01"] * (residency_module._MAX_EVENTS_PER_CALL + 1)
+    sent = []
+
+    def recv(flags):
+        if not events:
+            raise zmq.Again
+        return events.pop()
+
+    def send(message, flags):
+        sent.append(msgspec.msgpack.decode(message))
+
+    feed = _ResidencyFeed("127.0.0.1", 1)  # Not bound.
+    feed._socket = SimpleNamespace(recv=recv, send=send)
+    feed._endpoint, feed._incarnation = "tcp://guard:1", "0" * 32
+
+    def lists():
+        return sum("complete_native_ids" in message for message in sent)
+
+    feed.publish()
+    assert len(events) == 1 and lists() == 1
+    feed.publish()
+    assert not events and lists() == 2
+    feed.publish()
+    assert lists() == 2
+
+
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
     core = Mock()
     monkeypatch.setattr(guard_module, "_KVCRCore", Mock(return_value=core))

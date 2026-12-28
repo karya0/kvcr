@@ -323,7 +323,7 @@ Every new subscription, including the one ZMQ makes when it reconnects, brings o
 
 A subscriber must drop all IDs when `guard_incarnation` changes. After 3 seconds without a message, it must stop using the IDs, close its `SUB` socket and create a new one, which brings a new list: the KVCR Guard stops sending when it fails or exits, and can pause during long operations.
 
-The KVCR Guard never waits for a subscriber. It queues up to 10,000 messages for a slow one and drops newer messages for that subscriber while the queue is full. Nothing reports or repeats a dropped message. A lost addition costs cache hits, and a lost removal costs failed lookups, until the next full list. The list has no size limit and takes about 9 bytes per ID, so set the subscriber's maximum message size, if any, to fit the KVCR Guard's pools.
+The KVCR Guard never waits for a subscriber. It queues up to 10,000 messages for a slow one and drops newer messages for that subscriber while the queue is full. Nothing reports or repeats a dropped message. A lost addition costs cache hits, and a lost removal costs failed lookups, until the next full list. The list has no size limit and takes about 9 bytes per ID, so set the subscriber's maximum message size, if any, to fit the KVCR Guard's pools. Full lists count toward the 10,000 queued messages whatever their size, so a subscriber that stalls for long while others keep reconnecting can make the KVCR Guard hold many full lists in memory.
 
 An ID is listed from when the KVCR Guard holds all pieces of its block until it drops the last block with that ID. A block whose removal waits for a running pull is still listed, though new pulls of it fail.
 

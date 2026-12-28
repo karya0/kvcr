@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 _SIGN_OF_LIFE_SECONDS = 1.0
 # Per slow subscriber: about ten seconds of the most that the Guard's loop sends.
 _MAX_QUEUED = 10_000
+# Read per call, so that steady subscriptions cannot hold up the Guard's loop.
+_MAX_EVENTS_PER_CALL = 64
 
 
 class _ResidencyFeed:
@@ -78,7 +80,7 @@ class _ResidencyFeed:
         thread calls into it.
         """
         try:
-            while True:
+            for _ in range(_MAX_EVENTS_PER_CALL):
                 if self._socket.recv(zmq.NOBLOCK).startswith(b"\x01"):
                     self._list_due = True
         except zmq.Again:
